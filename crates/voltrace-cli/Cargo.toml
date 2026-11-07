@@ -1,0 +1,14 @@
+[package]
+name = "voltrace-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lab runner for VolTrace cases"
+
+[[bin]]
+name = "voltrace-cli"
+path = "src/main.rs"
+
+[dependencies]
+voltrace-bridge = { path = "../voltrace-bridge" }
+voltrace-core = { path = "../voltrace-core" }

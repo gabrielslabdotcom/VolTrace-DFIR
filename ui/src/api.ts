@@ -1,0 +1,503 @@
+import { invoke } from "@tauri-apps/api/core";
+
+export type ImageRecord = {
+  id: number;
+  path: string;
+  transport: string;
+  sshHost: string | null;
+  size: number;
+  sha256: string;
+  osBanner: string | null;
+  acquiredAt: string | null;
+};
+
+export type JobRecord = {
+  id: number;
+  kind: string;
+  status: string;
+  command: string | null;
+  log: string | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+  elapsedMs: number | null;
+};
+
+export type ProcessRow = {
+  pid: number | null;
+  ppid: number | null;
+  name: string | null;
+  offset: string | null;
+  threads: number | null;
+  handles: number | null;
+  session: number | null;
+  wow64: boolean | null;
+  createTime: string | null;
+  exitTime: string | null;
+  source: string | null;
+  rawJson: string | null;
+  hidden: boolean;
+};
+
+export type ConnectionRow = {
+  proto: string | null;
+  localAddr: string | null;
+  localPort: number | null;
+  foreignAddr: string | null;
+  foreignPort: number | null;
+  state: string | null;
+  pid: number | null;
+  owner: string | null;
+  created: string | null;
+  offset: string | null;
+  source: string | null;
+  rawJson: string | null;
+};
+
+export type FindingRow = {
+  pid: number | null;
+  process: string | null;
+  startVpn: string | null;
+  endVpn: string | null;
+  tag: string | null;
+  protection: string | null;
+  preview: string | null;
+  source: string | null;
+  rawJson: string | null;
+};
+
+export type CommandLineRow = {
+  pid: number | null;
+  process: string | null;
+  args: string | null;
+  source: string | null;
+  rawJson: string | null;
+};
+
+export type ModuleRow = {
+  offset: string | null;
+  base: string | null;
+  size: number | null;
+  name: string | null;
+  path: string | null;
+  loadTime: string | null;
+  source: string | null;
+  rawJson: string | null;
+};
+
+export type DllRow = {
+  pid: number | null;
+  process: string | null;
+  base: string | null;
+  size: number | null;
+  name: string | null;
+  path: string | null;
+  loadTime: string | null;
+  source: string | null;
+  rawJson: string | null;
+};
+
+export type TimelineRow = {
+  at: string;
+  kind: string;
+  summary: string;
+  pid: number | null;
+  source: string | null;
+};
+
+export type PersistenceRow = {
+  kind: string;
+  name: string | null;
+  detail: string | null;
+  path: string | null;
+  pid: number | null;
+  at: string | null;
+  source: string | null;
+  rawJson: string | null;
+};
+
+export type ConsoleTextRow = {
+  pid: number | null;
+  process: string | null;
+  kind: string;
+  text: string;
+  source: string | null;
+};
+
+export type ClipboardRow = {
+  session: string | null;
+  format: string | null;
+  text: string;
+  source: string | null;
+};
+
+export type AccountRow = {
+  kind: string;
+  name: string | null;
+  detail: string | null;
+  value: string | null;
+  source: string | null;
+};
+
+export type FileRow = {
+  name: string | null;
+  offset: string | null;
+  source: string | null;
+};
+
+export type WindowRow = {
+  title: string | null;
+  process: string | null;
+  pid: number | null;
+  offset: string | null;
+  source: string | null;
+};
+
+export type LdrModuleRow = {
+  pid: number | null;
+  process: string | null;
+  base: string | null;
+  inLoad: boolean | null;
+  inInit: boolean | null;
+  inMem: boolean | null;
+  mappedPath: string | null;
+  source: string | null;
+  rawJson: string | null;
+};
+
+export type VadRow = {
+  pid: number | null;
+  process: string | null;
+  offset: string | null;
+  startVpn: string | null;
+  endVpn: string | null;
+  tag: string | null;
+  protection: string | null;
+  privateMemory: boolean | null;
+  parent: string | null;
+  file: string | null;
+  commitCharge: number | null;
+  source: string | null;
+  rawJson: string | null;
+};
+
+export type Snapshot = {
+  dir: string;
+  image: ImageRecord | null;
+  jobs: JobRecord[];
+  processes: ProcessRow[];
+  connections: ConnectionRow[];
+  findings: FindingRow[];
+  commandLines: CommandLineRow[];
+  modules: ModuleRow[];
+  dlls: DllRow[];
+  timeline: TimelineRow[];
+  persistence: PersistenceRow[];
+  consoleText: ConsoleTextRow[];
+  clipboard: ClipboardRow[];
+  accounts: AccountRow[];
+  files: FileRow[];
+  windows: WindowRow[];
+  ldrModules: LdrModuleRow[];
+  hiddenScan: string | null;
+  vol2Profile: string | null;
+};
+
+export type TraceNode = {
+  id: string;
+  kind: string;
+  label: string;
+  pid: number | null;
+  score: number;
+  badges: string[];
+  detail: string;
+  sourcePlugin?: string | null;
+  sourceJobKind?: string | null;
+  recordRef?: string | null;
+  legacyId?: string | null;
+  resolutionStatus?: string | null;
+};
+
+export type TraceEdge = {
+  id: string;
+  kind: string;
+  from: string;
+  to: string;
+  label: string;
+  score: number;
+  derivation?: string | null;
+  confidenceClass?: string | null;
+  rulesetVersion?: string | null;
+  matchDetail?: string | null;
+};
+
+export type TraceGraph = {
+  traceGraphFormatVersion: number;
+  generatedBy: string;
+  generatedAt: string;
+  graphHash: string;
+  rulesetVersion?: string;
+  imageSha256?: string;
+  inputRunIds?: number[];
+  nodes: TraceNode[];
+  edges: TraceEdge[];
+};
+
+export type GapHint = {
+  id: string;
+  message: string;
+  suggestPlugin: string | null;
+};
+
+export type CaseBrief = {
+  caseBriefFormatVersion: number;
+  generatedBy: string;
+  generatedAt: string;
+  graphHash: string;
+  imagePath: string | null;
+  imageSha256: string | null;
+  osBanner: string | null;
+  jobsRun: string[];
+  topNodes: TraceNode[];
+  topEdges: TraceEdge[];
+  gaps: GapHint[];
+  processCount: number;
+  connectionCount: number;
+  findingCount: number;
+  persistenceCount: number;
+  consoleCount: number;
+};
+
+export type EvidenceThreadStep = {
+  evidenceId: string;
+  note: string | null;
+  status: string;
+};
+
+export type EvidenceThread = {
+  id: number;
+  title: string;
+  seedId: string;
+  stepsJson: string;
+  notes: string | null;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type EvidenceThreadInput = {
+  title: string;
+  seedId: string;
+  steps: EvidenceThreadStep[];
+  notes: string | null;
+};
+
+export type AiProviderConfig = {
+  endpoint: string;
+  model: string;
+  apiKey: string | null;
+  mode: string;
+};
+
+export type RedactionManifest = {
+  createdAt: string;
+  mode: string;
+  endpoint: string;
+  model: string;
+  options: {
+    includeConsoleExcerpts: boolean;
+    includeAccounts: boolean;
+    redactIps: boolean;
+    redactUsernames: boolean;
+    consoleMaxChars: number;
+  };
+  strippedFields: string[];
+  tokenized: string[];
+  payloadBytes: number;
+  promptHash: string;
+};
+
+export type NarrativeSentence = {
+  text: string;
+  citations: string[];
+};
+
+export type EvidenceRef = {
+  id: string;
+  reason: string;
+};
+
+export type TheoryItem = {
+  title: string;
+  confidence: string;
+  mitre: string | null;
+  citations: string[];
+  unverified: boolean;
+  observedActivity?: string;
+  supportingEvidence?: EvidenceRef[];
+  nextSteps?: string[];
+};
+
+export type AiCitation = {
+  observationId: string;
+  fields: string[];
+  excerptHash?: string | null;
+};
+
+export type AiClaim = {
+  text: string;
+  claimType: string;
+  epistemicStatus: string;
+  confidence: string;
+  citations: AiCitation[];
+  mitre?: string | null;
+  droppedReason?: string | null;
+};
+
+export type AiNarrative = {
+  aiRunFormatVersion: number;
+  generatedBy: string;
+  model: string;
+  providerMode: string;
+  createdAt: string;
+  graphHash: string;
+  rulesetVersion?: string;
+  outcome?: string;
+  claims?: AiClaim[];
+  summary: NarrativeSentence[];
+  theories: TheoryItem[];
+  limitations: string[];
+  droppedClaims?: string[];
+  stale?: boolean;
+};
+
+export type GenerateNarrativeRequest = {
+  useCloud: boolean;
+  includeConsoleExcerpts: boolean;
+  confirmRedaction: boolean;
+  endpoint?: string | null;
+  model?: string | null;
+  apiKey?: string | null;
+};
+
+export type GenerateNarrativeResult = {
+  narrative: AiNarrative;
+  reportMarkdown: string;
+  manifest: RedactionManifest;
+  runId: number;
+  reportPath: string;
+};
+
+export type ExportResult = {
+  dest: string;
+  manifestSha256: string;
+  warnings: string[];
+  receipt: {
+    createdAt: string;
+    appVersion: string;
+    warnings: string[];
+    outcome: string;
+    dest: string;
+  };
+};
+
+export type EvidenceRecord = {
+  evidenceId: string;
+  resolutionStatus: string;
+  observation: {
+    id: string;
+    kind: string;
+    locator: string;
+    rowHash: string;
+    canonicalJson: string;
+    firstRunId: number | null;
+    label: string | null;
+    pid: number | null;
+    createdAt: string;
+  } | null;
+  node: TraceNode | null;
+  relatedEdges: TraceEdge[];
+  sourceRun: {
+    id: number;
+    kind: string;
+    plugin: string | null;
+    command: string | null;
+    outcome: string;
+  } | null;
+  sourceArtifact: {
+    id: number;
+    relativePath: string;
+    sha256: string;
+    role: string;
+  } | null;
+  tab: string | null;
+  rowKey: string | null;
+  citedFields: string[];
+  derivationRationale: string | null;
+  rawJson: string | null;
+  stale: boolean;
+  legacyId: string | null;
+};
+
+export type VerifyResult = {
+  ok: boolean;
+  missing: string[];
+  changed: string[];
+  unexpected: string[];
+  manifestOk: boolean;
+};
+
+export const api = {
+  casesDir: () => invoke<string>("cases_dir"),
+  createCase: (parent: string, name: string) => invoke<string>("create_case", { parent, name }),
+  revealPath: (path: string) => invoke<void>("reveal_path", { path }),
+  snapshot: (dir: string) => invoke<Snapshot>("open_snapshot", { dir }),
+  ingestLocal: (dir: string, dump: string) => invoke<void>("begin_ingest_local", { dir, dump }),
+  analyze: (dir: string, kind: string) => invoke<void>("begin_analysis", { dir, kind }),
+  analyzeMany: (dir: string, kinds: string[]) => invoke<void>("begin_analysis_many", { dir, kinds }),
+  analyzePid: (dir: string, kind: string, pid: number) => invoke<void>("begin_analysis_pid", { dir, kind, pid }),
+  exportCase: (dir: string) => invoke<ExportResult>("export_case", { dir }),
+  verifyExport: (dir: string) => invoke<VerifyResult>("verify_export", { dir }),
+  resolveEvidence: (dir: string, evidenceId: string) =>
+    invoke<EvidenceRecord>("resolve_evidence_cmd", { dir, evidenceId }),
+  getLatestNarrative: (dir: string) => invoke<AiNarrative | null>("get_latest_narrative", { dir }),
+  processDlls: (dir: string, pid: number) => invoke<DllRow[]>("process_dlls", { dir, pid }),
+  processVads: (dir: string, pid: number) => invoke<VadRow[]>("process_vads", { dir, pid }),
+  launchCase: () => invoke<string | null>("launch_case"),
+  volatilityPath: () => invoke<string | null>("volatility_path"),
+  setVolatilityPath: (executable: string) => invoke<void>("set_volatility_path", { executable }),
+  volatility2Path: () => invoke<string | null>("volatility2_path"),
+  setVolatility2Path: (executable: string) => invoke<void>("set_volatility2_path", { executable }),
+  setVol2Profile: (dir: string, profile: string) => invoke<void>("set_vol2_profile", { dir, profile }),
+  appVersion: () => invoke<string>("get_app_version"),
+  buildTraceGraph: (dir: string) => invoke<TraceGraph>("build_trace_graph", { dir }),
+  getTraceGraph: (dir: string) => invoke<TraceGraph | null>("get_trace_graph", { dir }),
+  getCaseBrief: (dir: string) => invoke<CaseBrief | null>("get_case_brief", { dir }),
+  listEvidenceThreads: (dir: string) => invoke<EvidenceThread[]>("list_evidence_threads", { dir }),
+  saveEvidenceThread: (dir: string, input: EvidenceThreadInput, id: number | null) =>
+    invoke<EvidenceThread>("save_evidence_thread", { dir, input, id }),
+  saveEvidenceThreadRevision: (
+    dir: string,
+    input: EvidenceThreadInput,
+    id: number | null,
+    disposition: string | null,
+    rationale: string | null
+  ) =>
+    invoke<EvidenceThread>("save_evidence_thread_revision", {
+      dir,
+      input,
+      id,
+      disposition,
+      rationale,
+    }),
+  deleteEvidenceThread: (dir: string, id: number) => invoke<void>("delete_evidence_thread", { dir, id }),
+  startEvidenceThread: (dir: string, seedId: string, title?: string) =>
+    invoke<EvidenceThread>("start_evidence_thread", { dir, seedId, title: title ?? null }),
+  setAnalystLabel: (dir: string, label: string) => invoke<void>("set_analyst_label", { dir, label }),
+  getAiConfig: () => invoke<AiProviderConfig>("get_ai_config"),
+  setAiConfig: (config: AiProviderConfig) => invoke<void>("set_ai_config", { config }),
+  testAi: (config?: AiProviderConfig) => invoke<string>("test_ai", { config: config ?? null }),
+  previewAiRedaction: (dir: string, includeConsoleExcerpts: boolean) =>
+    invoke<[unknown, RedactionManifest]>("preview_ai_redaction", { dir, includeConsoleExcerpts }),
+  generateAiNarrative: (dir: string, request: GenerateNarrativeRequest) =>
+    invoke<GenerateNarrativeResult>("generate_ai_narrative", { dir, request }),
+  exportTrace: (dir: string) => invoke<ExportResult>("export_trace", { dir }),
+};

@@ -1,0 +1,11 @@
+[package]
+name = "voltrace-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Volatility bridge for VolTrace"
+
+[dependencies]
+voltrace-core = { path = "../voltrace-core" }
+serde_json.workspace = true
+thiserror.workspace = true

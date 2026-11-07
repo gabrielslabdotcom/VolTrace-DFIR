@@ -1,0 +1,15 @@
+target/
+node_modules/
+ui/node_modules/
+ui/dist/
+lumen-cases/
+*.lumen/
+*.voltrace/
+.cursor/
+.DS_Store
+*.dmg
+*.app
+*.exe
+*.log
+Module_05/
+Admin_ProcessingCrime.pdf

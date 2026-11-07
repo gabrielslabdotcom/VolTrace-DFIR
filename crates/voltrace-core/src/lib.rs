@@ -1,0 +1,42 @@
+mod ai;
+mod audit;
+mod case;
+mod evidence;
+mod export;
+mod image;
+mod migrate;
+mod remote;
+mod resolve;
+mod trace;
+
+pub use ai::{
+    export_trace_bundle, generate_narrative, latest_ai_report_path, latest_narrative,
+    load_ai_config, preview_redaction, render_analyst_report, save_ai_config, test_ai_connection,
+    AiClaim, AiCitation, AiError, AiNarrative, AiProviderConfig, AiRunRecord, EvidenceRef,
+    GenerateNarrativeRequest, GenerateNarrativeResult, RedactionManifest, RedactionOptions,
+    TheoryItem, AI_RUN_FORMAT_VERSION,
+};
+pub use audit::{AuditEvent, ThreadRevision};
+pub use case::{
+    AccountRow, Case, CaseError, ClipboardRow, CommandLineRow, ConnectionRow, ConsoleTextRow,
+    DllRow, FileRow, FindingRow, ImageRecord, JobRecord, LdrModuleRow, ModuleRow, PersistenceRow,
+    ProcessRow, Snapshot, TimelineRow, VadRow, WindowRow,
+};
+pub use evidence::{
+    assertion_id, make_observation_id, AnalysisRun, Observation, SourceArtifact, PARSER_VERSION,
+    RULESET_VERSION,
+};
+pub use export::{
+    export_case_bundle, verify_export_bundle, ExportManifest, ExportReceipt, ExportResult,
+    VerifyResult,
+};
+pub use image::{inspect_raw, RawImage};
+pub use migrate::{CASE_FORMAT_CURRENT, USER_VERSION};
+pub use remote::{capture_ssh, powershell, ps_quote, read_pipes, Captured, RemoteFile};
+pub use resolve::{resolve_evidence, EvidenceRecord};
+pub use trace::{
+    app_version, build_and_persist, build_case_brief, build_trace_graph, detect_gaps,
+    expand_thread_from_seed, load_case_brief, load_trace_graph, render_deterministic_report,
+    CaseBrief, EvidenceThread, EvidenceThreadInput, EvidenceThreadStep, GapHint, TraceEdge,
+    TraceGraph, TraceNode, CASE_BRIEF_FORMAT_VERSION, CASE_FORMAT, TRACE_GRAPH_FORMAT_VERSION,
+};

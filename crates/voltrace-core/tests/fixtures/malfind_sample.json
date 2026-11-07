@@ -1,0 +1,20 @@
+[
+  {
+    "PID": 1312,
+    "Process": "explorer.exe",
+    "Start VPN": "0x7ff00000",
+    "End VPN": "0x7ff01000",
+    "Tag": "VadS",
+    "Protection": "PAGE_EXECUTE_READWRITE",
+    "Notes": "Function prologue"
+  },
+  {
+    "PID": 1312,
+    "Process": "explorer.exe",
+    "Start VPN": "0x7ff02000",
+    "End VPN": "0x7ff03000",
+    "Tag": "VadS",
+    "Protection": "PAGE_EXECUTE_READWRITE",
+    "Notes": "Function prologue"
+  }
+]
