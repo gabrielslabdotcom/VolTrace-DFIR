@@ -1,10 +1,20 @@
 # VolTrace DFIR
 
-License: [MIT](LICENSE) or the [Volatility Software License 1.0](LICENSE-VSL.txt), whichever you choose. See [License](#license).
+VolTrace DFIR is a desktop app for examining the memory of a Windows computer. It runs [Volatility 3](https://github.com/volatilityfoundation/volatility3) on a raw memory image, flags what deserves a closer look, and links every finding to the plugin output it came from.
 
-VolTrace DFIR is a Windows memory triage app. It keeps a case, hashes a raw memory dump, and asks Volatility 3 (and optionally Volatility 2.6) for process, network, injection, persistence, and related checks. It links the results in Memory Trace, keeps every row tied to the plugin output it came from, and exports a bundle that can be verified later.
+![Overview of a case: the image, two flagged processes, and what has been checked](docs/images/overview.png)
 
-See [CHANGELOG.md](CHANGELOG.md) for release history.
+- **See what stands out:** hidden, replaced or injected processes, programs in unusual places, and signs of tampering, each with its reason
+- **Know what was checked:** "found nothing", "not run", "failed" and "not supported" are never confused
+- **Follow the links** between processes, connections, injected memory and autostart entries
+- **Search all evidence** at once, and save any table as CSV
+- **Prove it:** stored plugin output, SHA-256 hashes, an audit log, and an export that can be verified later
+
+It runs on Windows and Mac, and your evidence stays on your computer. The optional AI report uses a model on your computer by default.
+
+[Install](#install) · [First case](#triage-workflow) · [Flags](#flags) · [Plugins](#plugins) · [Export](#export-and-verification) · [Build from source](#building-from-source) · [Changelog](CHANGELOG.md) · [License](#license)
+
+The screenshots show a made-up case.
 
 ## What's new in 0.7.0
 
@@ -15,40 +25,68 @@ See [CHANGELOG.md](CHANGELOG.md) for release history.
 
 See the [changelog](CHANGELOG.md) for earlier versions and what they got wrong.
 
-Opening an older case migrates it to schema v5 and backs up `case.db` first. Earlier versions cannot open a migrated case. See [docs/case-schema-v5.md](docs/case-schema-v5.md).
+## Install
 
-## Prerequisites
+### What you need
 
-Before the first case: the app is installed, Volatility 3 is chosen, a raw dump is on this computer, and the network is available for the first symbol download. If you need clipboard, shellbags, console history from Volatility 2, or the other Volatility 2 scans, also choose Volatility 2.6 and a profile.
+| What | Details |
+|------|---------|
+| Computer | Windows 10 or 11 (x64), or macOS 13.1 or later. Windows also needs Microsoft Edge WebView2, which current versions include |
+| Volatility 3 | A separate, free program. VolTrace DFIR does not include it. See [step 3](#3-set-up-volatility-3) |
+| Memory image | A raw dump of a Windows computer's memory, on the same computer as the app. E01, AFF4 and hibernation files are not converted |
+| Internet access | For the first analysis of each Windows version, when Volatility downloads symbol files from Microsoft. To work offline, see [Symbols](#settings-and-symbols) |
 
-### Required
+### 1. Download
 
-These are the minimum to run process triage on a local raw dump.
+Get the file for your computer, and `SHA256SUMS.txt`, from [Releases](https://github.com/gabrielslabdotcom/VolTrace-DFIR/releases). If 0.7.0 is not listed there yet, you can [build it from source](#building-from-source).
 
-| What | You need |
-|------|----------|
-| Host | Windows 10 or 11 (x64), or macOS 13.1 or later. On Windows, Microsoft Edge WebView2. Current Windows 10 and 11 already include it. |
-| VolTrace DFIR | The installer for your system. See [Install](#install). |
-| Volatility 3 | A separate install. VolTrace DFIR does not include Volatility, Python, Rust, or Node. On Windows select `vol.exe`. On Mac select the `vol` executable. Select the Volatility 3 executable. The Volatility 2 `volatility.exe` has its own setting. |
-| Memory image | A Windows raw physical memory dump on the same computer as the app. The dump is hashed in place and stays where it is. VolTrace DFIR does not convert E01, AFF4, or hibernation files. |
-| Settings folder | VolTrace DFIR makes it for each user: `%LOCALAPPDATA%\VolTrace` on Windows, or `~/Library/Application Support/VolTrace` on Mac. It holds the saved Volatility path, the symbols and the AI settings. |
-| First analysis | Network access so Volatility 3 can download Microsoft symbol files into the `symbols` folder under that path, and free disk space there. The first process list can take several minutes. If the computer is offline, or the symbols cannot be downloaded, Volatility reports an unsatisfied requirement or that it found no suitable symbol table, and the process list does not load. |
+| Computer | File |
+|----------|------|
+| Windows 10 or 11 (x64) | `VolTrace-DFIR_0.7.0_windows-x64-setup.exe` |
+| Mac with Apple silicon (M1 or later) | `VolTrace-DFIR_0.7.0_macos-apple-silicon.dmg` |
+| Mac with Intel | `VolTrace-DFIR_0.7.0_macos-intel.dmg` |
 
-### Optional
+The installers are **not signed**, so Windows and macOS cannot tell you who made them and will warn you. Before you open one, compare its SHA-256 with its line in `SHA256SUMS.txt`.
 
-These are needed only for specific plugins or features.
+Windows, in PowerShell:
 
-| What | You need |
-|------|----------|
-| Volatility 2.6 | A separate executable, chosen under **Volatility 2** in Settings and saved as `volatility2.txt` beside the Volatility 3 path. Clipboard text, Shellbags, and **connscan** need it. For files, window titles, SAM hashes, LSA secrets, cached domain hashes, and Timeliner it is a fallback, used only when Volatility 3 does not have the plugin or cannot read this version of Windows. Console text uses Volatility 2 `consoles` when a profile is saved, and Volatility 3 otherwise. Connections use connscan when the case profile starts with `WinXP` or `Win2003`. If Volatility 3 cannot return a process list, the app can fall back to Volatility 2 `pslist` when this executable and a profile are set. |
-| Volatility 2 profile | One profile for the case. The list in the app is `WinXPSP2x86`, `WinXPSP3x86`, `Win7SP1x86`, `Win7SP1x64`, and `Win10x64_14393`. You can type any other profile name from that Volatility 2 install. **Suggest a profile** runs `imageinfo`. You still choose the profile. If the image is a Windows build newer than 14393, clipboard and Shellbags stay off because Volatility 2.6 has no profile for that build. Console text still runs through Volatility 3. |
-| AI narrator | A local OpenAI-compatible endpoint (default `http://127.0.0.1:11434/v1`, model `llama3.2`), such as Ollama or LM Studio. Without it, report generation falls back to deterministic-only content. An endpoint on another computer requires a redaction preview and explicit confirmation. |
+```powershell
+Get-FileHash .\VolTrace-DFIR_0.7.0_windows-x64-setup.exe
+```
 
-### Volatility 3 install (your responsibility)
+Mac, in Terminal (use the name of your file):
+
+```bash
+shasum -a 256 VolTrace-DFIR_0.7.0_macos-intel.dmg
+```
+
+With the [GitHub CLI](https://cli.github.com) you can also confirm that GitHub built the file from this repository:
+
+```bash
+gh attestation verify VolTrace-DFIR_0.7.0_macos-intel.dmg --repo gabrielslabdotcom/VolTrace-DFIR
+```
+
+### 2. Install VolTrace DFIR
+
+**Windows**
+
+1. Run the setup file. If **Windows protected your PC** appears, press **More info**, then **Run anyway**
+2. Start **VolTrace DFIR** from the Start menu
+
+It installs for the current user only, in `%LOCALAPPDATA%\VolTrace DFIR`. To install on another PC, copy the setup file, not the installed program.
+
+**Mac**
+
+1. Open the DMG and drag **VolTrace DFIR** to **Applications**
+2. Open it. macOS says that it could not check the app. Press **Done**
+3. Open **System Settings > Privacy & Security**, scroll to **Security**, and press **Open Anyway**. The button is there for about an hour after step 2
+4. Confirm with your password. macOS remembers this for the installed version
+
+### 3. Set up Volatility 3
 
 VolTrace DFIR 0.7.0 was tested with Volatility 3 2.28.2.
 
-**Windows.** Download `volatility3-win-exes` from the [Volatility 3 releases](https://github.com/volatilityfoundation/volatility3/releases), unzip it into a folder you will keep, and choose `vol.exe`. It does not need Python.
+**Windows.** Download `volatility3-win-exes` from the [Volatility 3 releases](https://github.com/volatilityfoundation/volatility3/releases) and unzip it into a folder you will keep. It does not need Python.
 
 **Mac.** Install [pipx](https://pipx.pypa.io), then run this in Terminal:
 
@@ -58,65 +96,46 @@ pipx install volatility3==2.28.2 && pipx inject volatility3 pycryptodome yara-py
 
 `pycryptodome` is needed for account hashes, and `yara-python` for file system events in the timeline.
 
-After it is installed, confirm that executable runs and includes the Windows plugins. VolTrace DFIR calls `windows.pslist`, `windows.info`, and the other `windows.*` plugins named under Triage workflow, including `windows.netscan`, `windows.netstat`, `windows.malware.psxview`, `windows.malware.malfind`, `windows.malware.ldrmodules`, `windows.vadinfo` (per process), `windows.cmdline`, `windows.modules`, `windows.dlllist`, `windows.svcscan`, `windows.registry.scheduled_tasks`, `windows.registry.printkey`, `windows.registry.userassist`, `windows.shimcachemem`, `windows.registry.amcache`, `windows.getsids`, `windows.etwpatch`, and, under `windows.malware`, `pebmasquerade`, `processghosting`, `hollowprocesses`, `suspicious_threads`, `svcdiff`, and `drivermodule`. On a Volatility version without the `windows.malware.*` names, it uses the older names, such as `windows.malfind`. `pebmasquerade` has no older name.
+Then open VolTrace DFIR. The first screen lists the copies of Volatility 3 it finds:
 
-In the app, choose the executable once. The path is saved in `volatility.txt` in the settings folder.
+![First screen, with two copies of Volatility 3 found on the computer](docs/images/setup.png)
 
-## Install
+Press **Use this copy**. If yours is not listed, press **Choose executable** and select `vol.exe` on Windows or `vol` on Mac. VolTrace DFIR never starts a copy that you have not chosen.
 
-Volatility 3 and the memory dump are covered under Prerequisites.
+It then shows which features that copy has, and which library would add a missing one. You can change your choice later in **Settings**, the gear at the top right.
 
-Download the file for your computer, and `SHA256SUMS.txt`, from [Releases](https://github.com/gabrielslabdotcom/VolTrace-DFIR/releases).
+Next: [your first case](#triage-workflow).
 
-| Computer | File |
-|----------|------|
-| Windows 10 or 11 (x64) | `VolTrace-DFIR_0.7.0_windows-x64-setup.exe` |
-| Mac with Apple silicon (M1 or later) | `VolTrace-DFIR_0.7.0_macos-apple-silicon.dmg` |
-| Mac with Intel | `VolTrace-DFIR_0.7.0_macos-intel.dmg` |
+### Updating from an earlier version
 
-### Check the download first
+Install the new version over the old one. Your cases stay where they are.
 
-The installers are **not signed**, so Windows and macOS cannot tell you who made them and will warn you. Compare the file's SHA-256 with its line in `SHA256SUMS.txt`:
+- **Cases:** opening an older case migrates it to schema v5 and backs up `case.db` first. Earlier versions cannot open a migrated case. See [docs/case-schema-v5.md](docs/case-schema-v5.md)
+- **Settings on a Mac:** version 0.6 and earlier used one folder for all users. Its settings are copied the first time you open 0.7.0, and its symbols are still used from there
+- **Settings on Windows:** nothing is taken over from the old folder (`C:\ProgramData\VolTrace`), because any user of the PC can change it. Your earlier Volatility 3 is offered on the first screen. Choose Volatility 2 and enter the AI settings again. To keep downloaded symbols, copy the `symbols` folder yourself
 
-- Windows, in PowerShell: `Get-FileHash .\VolTrace-DFIR_0.7.0_windows-x64-setup.exe`
-- Mac, in Terminal: `shasum -a 256 VolTrace-DFIR_0.7.0_macos-intel.dmg`
+### Removing it
 
-With the [GitHub CLI](https://cli.github.com) you can also confirm that GitHub built the file from this repository:
+On Windows, use **Settings > Apps**. On a Mac, move the app to the Trash. Cases and settings stay until you delete their folders.
 
-```bash
-gh attestation verify VolTrace-DFIR_0.7.0_macos-intel.dmg --repo gabrielslabdotcom/VolTrace-DFIR
-```
+## Settings and symbols
 
-### Windows
-
-1. Run the setup file. If **Windows protected your PC** appears, press **More info**, then **Run anyway**
-2. Start **VolTrace DFIR** from the Start menu
-
-It installs for the current user only, in `%LOCALAPPDATA%\VolTrace DFIR`. To install on another PC, copy the setup file, not the installed program.
-
-### Mac
-
-1. Open the DMG and drag **VolTrace DFIR** to **Applications**
-2. Open it. macOS says that it could not check the app. Press **Done**
-3. Open **System Settings > Privacy & Security**, scroll to **Security**, and press **Open Anyway**. The button is there for about an hour after step 2
-4. Confirm with your password. macOS remembers this for the installed version
-
-## Configure Volatility
-
-Until Volatility 3 is chosen, the first screen lists the copies found on this computer. Press **Use this copy**, or **Choose executable** to select `vol.exe` on Windows or `vol` on Mac. VolTrace DFIR never starts a copy that you have not chosen. Change it later in **Settings** (the gear at the top right).
-
-**Volatility 2** is optional. See Prerequisites for which plugins need it, and for the profile. Choose its executable in the same place, then set a profile for the open case.
-
-The choice is saved for your user account, in `volatility.txt` in the settings folder:
+VolTrace DFIR keeps its settings for each user:
 
 - Windows: `%LOCALAPPDATA%\VolTrace`
 - Mac: `~/Library/Application Support/VolTrace`
 
-Version 0.6 and earlier used one folder for all users. On a Mac, its settings are copied the first time you open 0.7.0, and its symbols are still used from there. On Windows nothing is taken over, because any user of the PC can change that folder (`C:\ProgramData\VolTrace`). Your earlier Volatility 3 is offered on the first screen, and you enter the AI settings again. To keep downloaded symbols, copy the `symbols` folder yourself.
+The folder holds the Volatility paths (`volatility.txt`, `volatility2.txt`), the AI settings, and Volatility's cache. Downloaded symbols go in its `symbols` folder.
 
-The app can run only the plugins that this Volatility install actually has. **Settings** lists the features that are missing, and the library that would add them. VolTrace DFIR does not install anything itself.
+To work without internet access, put a symbol package there as `symbols/windows.zip`. The first analysis then takes longer while Volatility indexes it. If no matching symbols are found, Volatility reports an unsatisfied requirement and no processes are listed.
 
-VolTrace DFIR tells Volatility to keep its cache in the settings folder. Downloaded symbols go in its `symbols` folder. A symbol package you already have can sit there as `windows.zip`. Network access and the first download are covered under Prerequisites.
+### Optional parts
+
+| What | When you need it |
+|------|------------------|
+| Volatility 2.6 | A separate executable, chosen under **Volatility 2** in Settings and saved as `volatility2.txt` beside the Volatility 3 path. Clipboard text, Shellbags, and **connscan** need it. For files, window titles, SAM hashes, LSA secrets, cached domain hashes, and Timeliner it is a fallback, used only when Volatility 3 does not have the plugin or cannot read this version of Windows. Console text uses Volatility 2 `consoles` when a profile is saved, and Volatility 3 otherwise. Connections use connscan when the case profile starts with `WinXP` or `Win2003`. If Volatility 3 cannot return a process list, the app can fall back to Volatility 2 `pslist` when this executable and a profile are set. |
+| Volatility 2 profile | One profile for the case. The list in the app is `WinXPSP2x86`, `WinXPSP3x86`, `Win7SP1x86`, `Win7SP1x64`, and `Win10x64_14393`. You can type any other profile name from that Volatility 2 install. **Suggest a profile** runs `imageinfo`. You still choose the profile. If the image is a Windows build newer than 14393, clipboard and Shellbags stay off because Volatility 2.6 has no profile for that build. Console text still runs through Volatility 3. |
+| AI narrator | A local OpenAI-compatible endpoint (default `http://127.0.0.1:11434/v1`, model `llama3.2`), such as Ollama or LM Studio. Without it, report generation falls back to deterministic-only content. An endpoint on another computer requires a redaction preview and explicit confirmation. |
 
 ## Cases
 
@@ -133,6 +152,8 @@ The steps are the same on Windows and Mac.
 5. Start on **Overview**: it lists flagged processes with the reason for each flag, and what has been checked.
 6. Select any row to see why it was flagged, its process, and its source.
 7. Build **Trace** to see how the evidence is linked. **Export case** writes the frozen bundle.
+
+![Process table with a selected svchost.exe, and the reasons it was flagged](docs/images/processes.png)
 
 ### Reading the sidebar
 
@@ -161,6 +182,8 @@ Choosing a different image asks first, then clears every table and Trace, becaus
 - An address that starts with `0x` also finds the stored memory range that contains it
 - It searches the values VolTrace stores. It does not search the image itself, the raw plugin output, Threads or the report
 - The end of the results lists what was not searched, because no plugin has read it yet
+
+![Search results for "public", grouped by table](docs/images/search.png)
 
 **Save CSV**, above each table, saves the rows on screen in the order shown. It adds columns for the evidence ID, the matching process, the plugin run and the image SHA-256. Timeline rows come from many plugins, so they name no run.
 
@@ -221,6 +244,8 @@ Windows reuses PIDs, so a PID alone does not identify a process. VolTrace also c
 | Shellbags | Vol 2 | Folders opened in Explorer |
 | Clipboard | Vol 2 | Copied text |
 
+VolTrace DFIR calls `windows.pslist`, `windows.info`, and the other `windows.*` plugins named under Triage workflow, including `windows.netscan`, `windows.netstat`, `windows.malware.psxview`, `windows.malware.malfind`, `windows.malware.ldrmodules`, `windows.vadinfo` (per process), `windows.cmdline`, `windows.modules`, `windows.dlllist`, `windows.svcscan`, `windows.registry.scheduled_tasks`, `windows.registry.printkey`, `windows.registry.userassist`, `windows.shimcachemem`, `windows.registry.amcache`, `windows.getsids`, `windows.etwpatch`, and, under `windows.malware`, `pebmasquerade`, `processghosting`, `hollowprocesses`, `suspicious_threads`, `svcdiff`, and `drivermodule`. On a Volatility version without the `windows.malware.*` names, it uses the older names, such as `windows.malfind`. `pebmasquerade` has no older name.
+
 Slow choices take several minutes each, so they are not selected for you. Neither are account hashes and secrets, because they store credentials in the case and in its export.
 
 To load memory ranges for one process, select it and open **Memory ranges** in the details pane.
@@ -237,6 +262,8 @@ A Shimcache time is when the file was last modified, not when it ran. An Amcache
 ## Memory Trace and Evidence Threads
 
 Open **Trace** and press **Build Trace** once processes exist. Uncertain links are dashed.
+
+![Trace around svchost.exe: its parent, a hidden child process, an injection, a connection and an autostart entry](docs/images/trace.png)
 
 - **Process tree** shows parents and children. **Around selection** shows everything linked to one node.
 - **Source** in the details pane shows the plugin, run, stored file, its SHA-256, and the row as the plugin wrote it.
@@ -309,7 +336,7 @@ npm run dev
 
 That runs `tauri dev`. The Vite frontend listens on `http://localhost:1420`.
 
-To work on the interface with made-up data and no backend, run `npm --prefix ui run dev` and open `http://localhost:1420/?mock`. Add `&empty`, `&welcome`, or `&files=50000` for other states. Release builds do not contain this data.
+To work on the interface with made-up data and no backend, run `npm --prefix ui run dev` and open `http://localhost:1420/?mock`. Add `&demo` for the case in the screenshots, or `&empty`, `&welcome`, or `&files=50000` for other states. Release builds do not contain this data.
 
 ### Release bundle
 
@@ -317,7 +344,15 @@ To work on the interface with made-up data and no backend, run `npm --prefix ui 
 npm run build
 ```
 
-Targets are NSIS on Windows and `.app` / DMG on macOS (`src-tauri/tauri.conf.json`).
+Targets are NSIS on Windows and `.app` / DMG on macOS (`src-tauri/tauri.conf.json`). The result is in `target/release/bundle`.
+
+### Publish a version
+
+1. Set the same version in `Cargo.toml`, `src-tauri/tauri.conf.json` and `ui/package.json`, then run `npm --prefix ui install` and `cargo check` to update both lock files. `node scripts/check-version.mjs` confirms that they agree
+2. Push a tag such as `v0.7.0`. GitHub runs the tests, builds the three installers, and puts them in a **draft** release with their checksums
+3. Try the installers, then publish the draft
+
+Starting the **Release** workflow by hand builds the installers without making a release.
 
 ### Tests
 
@@ -336,7 +371,8 @@ The tests use a small stand-in for Volatility, so they need no memory image. The
 | `crates/voltrace-cli` | Command-line case runner |
 | `src-tauri` | Tauri desktop shell and IPC commands |
 | `ui` | React frontend |
-| `docs` | Case schema notes and plugin evaluation notes |
+| `scripts` | Version check and license list for the installers |
+| `docs` | Case schema notes, plugin evaluation notes, and screenshots |
 
 ## CLI reference
 
