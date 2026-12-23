@@ -1,0 +1,99 @@
+name: Release
+
+# A version tag builds the installers and puts them in a draft release.
+# Started by hand, it only builds them, so that they can be tried first.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    strategy:
+      matrix:
+        include:
+          - { name: windows-x64-setup, os: windows-latest, target: x86_64-pc-windows-msvc, bundle: nsis, file: exe }
+          - { name: macos-apple-silicon, os: macos-26, target: aarch64-apple-darwin, bundle: "app,dmg", file: dmg }
+          - { name: macos-intel, os: macos-15-intel, target: x86_64-apple-darwin, bundle: "app,dmg", file: dmg }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    # No build cache: an installer is made from the tagged source alone.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - name: Check that the versions agree
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: echo "VERSION=$(node scripts/check-version.mjs "$TAG")" >> "$GITHUB_ENV"
+      - name: Install packages
+        run: npm ci && npm --prefix ui ci
+      - name: Build the UI
+        run: npm --prefix ui run build
+      - name: Run the Rust tests
+        run: cargo test --workspace --locked --no-fail-fast
+      - name: Collect the licenses
+        run: node scripts/licenses.mjs ${{ matrix.target }}
+      - name: Build the installer
+        run: npx tauri build --ci --bundles ${{ matrix.bundle }} --config src-tauri/release.conf.json -- --locked
+      - name: Name the installer
+        run: |
+          mkdir installer
+          files=(target/release/bundle/*/*.${{ matrix.file }})
+          test "${#files[@]}" = 1
+          mv "${files[0]}" "installer/VolTrace-DFIR_${VERSION}_${{ matrix.name }}.${{ matrix.file }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.name }}
+          path: installer/*
+          if-no-files-found: error
+          retention-days: 14
+
+  draft:
+    name: Draft release
+    if: github.ref_type == 'tag' && github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: installer
+          merge-multiple: true
+      - name: Write the checksums
+        working-directory: installer
+        run: |
+          test "$(ls | wc -l)" = 3
+          sha256sum -- * > ../SHA256SUMS.txt
+          mv ../SHA256SUMS.txt .
+          cat SHA256SUMS.txt
+      - name: Record where the files were built
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: installer/VolTrace-DFIR_*
+      # It stays a draft until somebody publishes it.
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh release create "$TAG" installer/* --repo "$REPO" --draft --verify-tag --title "VolTrace DFIR ${TAG#v}" \
+            --notes "These installers are not signed. Before you open one, read [Install](https://github.com/$REPO/blob/$TAG/README.md#install). See the [changelog](https://github.com/$REPO/blob/$TAG/CHANGELOG.md) for what is new."
