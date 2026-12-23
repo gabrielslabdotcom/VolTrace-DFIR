@@ -6,7 +6,6 @@ license.workspace = true
 description = "Memory image inspection and VolTrace case storage"
 
 [dependencies]
-base64.workspace = true
 chrono.workspace = true
 memmap2.workspace = true
 rusqlite.workspace = true

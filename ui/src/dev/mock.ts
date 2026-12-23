@@ -12,7 +12,7 @@ export function install() {
   let graph: TraceGraph | null = params.has("empty") ? null : graphOf(snap);
   let trace: CaseStatus["trace"] = { state: graph ? "stale" : "missing", newerRuns: 1, reason: graph ? "Plugins have run since Trace was built." : null };
   let revision = 1;
-  let busyUntil = 0;
+  let busyUntil = params.has("busy") ? Infinity : 0;
   let lastError: string | null = null;
   let threads: Record<string, unknown>[] = [];
   const job = (kind: string) => {
@@ -41,6 +41,7 @@ export function install() {
         const busy = Date.now() < busyUntil;
         return { revision: `${revision}`, busy, running: busy ? snap.jobs[snap.jobs.length - 1] : null, trace, lastError } satisfies CaseStatus;
       }
+      case "stop_job": busyUntil = 0; revision += 1; return true;
       case "dismiss_error": lastError = null; return null;
       case "get_trace_graph": return graph;
       case "build_trace_graph": graph = graphOf(snap); trace = { state: "current", newerRuns: 0, reason: null }; revision += 1; return graph;
@@ -154,7 +155,7 @@ function fullCase(files: number): Snapshot {
     coverage: coverage({
       processes: { status: "found", count: processes.length - 1, plugin: "windows.pslist" }, psxview: { status: "found", count: 1 }, cmdline: { status: "found", count: processes.length - 2 },
       network: { status: "found", count: 3 }, injections: { status: "found", count: 1 }, ldrmodules: { status: "found", count: 2 }, services: { status: "found", count: 1 }, runkeys: { status: "found", count: 1 },
-      tasks: { status: "failed" }, userassist: { status: "empty" }, shimcache: { status: "empty", outdated: true }, consoles: { status: "found", count: 1 }, modules: { status: "failed", count: 0 }, filescan: { status: "found", count: files },
+      tasks: { status: "failed" }, userassist: { status: "empty" }, shimcache: { status: "empty", outdated: true }, consoles: { status: "stopped", count: 1, earlierRows: true }, modules: { status: "unsupported", count: 0 }, filescan: { status: "found", count: files },
     }),
     vadPids: [4120],
   };

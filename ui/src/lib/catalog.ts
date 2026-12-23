@@ -115,7 +115,7 @@ export function coverageFor(snap: Snapshot | null, keys: string[]): Coverage[] {
 
 /** The worst news first: a failure must not hide behind a count. */
 export function combinedStatus(items: Coverage[]): Coverage["status"] | "outdated" {
-  for (const status of ["running", "failed", "interrupted"] as const) {
+  for (const status of ["running", "failed", "interrupted", "stopped", "unsupported"] as const) {
     if (items.some((item) => item.status === status)) return status;
   }
   if (items.some((item) => item.outdated)) return "outdated";
@@ -130,6 +130,8 @@ export function statusText(item: Coverage): string {
     case "found": return item.count.toLocaleString("en-US");
     case "empty": return "None found";
     case "interrupted": return "Interrupted";
+    case "stopped": return "Stopped";
+    case "unsupported": return "Not supported";
     default: return "Failed";
   }
 }
@@ -137,7 +139,7 @@ export function statusText(item: Coverage): string {
 export function vol2Blocked(snap: Snapshot | null, volatility2: string | null): string | null {
   const build = Number(snap?.image?.osBanner?.match(/NT build\s+(\d+)/i)?.[1] ?? 0);
   if (build > 14393) return `Volatility 2 has no profile for Windows build ${build}.`;
-  if (snap?.image?.transport !== "ssh" && !volatility2) return "Choose a Volatility 2 executable in Settings first.";
+  if (!volatility2) return "Choose a Volatility 2 executable in Settings first.";
   if (!snap?.vol2Profile) return "Choose a Volatility 2 profile in Settings first.";
   return null;
 }

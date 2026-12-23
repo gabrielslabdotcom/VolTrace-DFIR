@@ -614,16 +614,22 @@ pub fn detect_gaps(snap: &Snapshot) -> Vec<GapHint> {
         let Some(item) = snap.coverage.iter().find(|item| item.key == *key) else { continue };
         let message = match item.status.as_str() {
             "not_run" => format!("{label} has not been run."),
-            "failed" | "interrupted" if item.earlier_rows => format!(
+            "unsupported" => format!("{label} was not checked. The plugin does not support this image."),
+            "failed" | "interrupted" | "stopped" if item.earlier_rows => format!(
                 "The latest {label} run did not finish. The rows shown are from an earlier run."
             ),
-            "failed" | "interrupted" => format!("The latest {label} run did not finish."),
+            "failed" | "interrupted" | "stopped" => format!("The latest {label} run did not finish."),
+            "found" if *key == "network" && item.plugin.as_deref().is_some_and(|name| name.ends_with("netstat")) => {
+                "Connections may be incomplete. netscan gave no rows on this image, and netstat can miss active and closed connections.".into()
+            }
             _ => continue,
         };
+        // Running an unsupported plugin again would not help.
+        let suggest_plugin = (!matches!(item.status.as_str(), "unsupported" | "found")).then(|| (*suggest).into());
         gaps.push(GapHint {
             id: (*id).into(),
             message,
-            suggest_plugin: Some((*suggest).into()),
+            suggest_plugin,
         });
     }
     let loaded: BTreeSet<i64> = snap.vad_pids.iter().copied().collect();

@@ -4,7 +4,7 @@ use std::sync::{LazyLock, Mutex};
 
 use voltrace_bridge::{
     ingest_local, reprocess, run_job, run_job_with_pid, run_selected, save_volatility, save_volatility2,
-    configured_volatility, configured_volatility2, JobKind,
+    configured_volatility, configured_volatility2, stop, stop_all, BridgeError, JobKind, Stoppable,
 };
 use voltrace_core::{
     app_version, build_and_persist, expand_thread_from_seed, export_case_bundle, generate_narrative,
@@ -122,6 +122,11 @@ fn raw_row(dir: String, dataset: String, row_id: i64) -> Result<Option<String>, 
 #[tauri::command(async)]
 fn begin_reprocess(dir: String) -> Result<(), String> {
     spawn_job(dir, move |path| reprocess(&path).map_err(|error| error.to_string()))
+}
+
+#[tauri::command(async)]
+fn stop_job(dir: String) -> bool {
+    stop(PathBuf::from(dir).as_path())
 }
 
 #[tauri::command(async)]
@@ -414,13 +419,18 @@ where
         }
         jobs.errors.remove(&path);
     }
+    let stoppable = Stoppable::new(&path);
     std::thread::spawn(move || {
+        let _stoppable = stoppable;
         let work_path = path.clone();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(work_path)))
             .unwrap_or_else(|_| Err("The job stopped unexpectedly. See the job log.".into()));
         if let Ok(mut jobs) = JOBS.lock() {
             jobs.active.remove(&path);
-            if let Err(error) = result {
+            // The analyst asked for a stop, so it is not an error to report.
+            if let Err(error) = result.or_else(|error| {
+                if error == BridgeError::Stopped.to_string() { Ok(()) } else { Err(error) }
+            }) {
                 eprintln!("voltrace job: {error}");
                 jobs.errors.insert(path, error);
             }
@@ -447,6 +457,7 @@ pub fn run() {
             dismiss_error,
             raw_row,
             begin_reprocess,
+            stop_job,
             begin_ingest_local,
             begin_analysis,
             begin_analysis_many,
@@ -481,6 +492,12 @@ pub fn run() {
             generate_ai_narrative,
             export_trace
         ])
-        .run(tauri::generate_context!())
-        .expect("VolTrace DFIR failed to start");
+        .build(tauri::generate_context!())
+        .expect("VolTrace DFIR failed to start")
+        .run(|_, event| {
+            // Volatility would otherwise keep running with nobody to read it.
+            if let tauri::RunEvent::Exit = event {
+                stop_all();
+            }
+        });
 }

@@ -6,12 +6,14 @@ VolTrace DFIR is a Windows memory triage app. It keeps a case, hashes a raw memo
 
 See [CHANGELOG.md](CHANGELOG.md) for release history.
 
-## What's new in 0.4.0
+## What's new in 0.4.1
 
-- A new interface: sidebar, overview, sortable tables, a details pane, and light and dark themes
-- Corrected parsers and rules. See the [changelog](CHANGELOG.md) for what earlier versions got wrong
-- Each kind of evidence shows whether it was run, failed, found nothing, or comes from an older version
-- **Read stored output again** applies the corrected parsers to an existing case without running Volatility
+- **Stop** ends a running plugin from **Activity** and keeps the results already stored
+- **Unsupported** shows when a plugin cannot read the image's version of Windows, instead of **None found**
+- Checked against a real Windows 11 image, which found and fixed missing tasks and DLLs, repeated services and false Loader flags
+- Images on another computer over SSH are no longer supported. Older cases that use one still open
+
+Version 0.4.0 brought the new interface and corrected parsers and rules. See the [changelog](CHANGELOG.md) for what earlier versions got wrong.
 
 Opening an older case migrates it to schema v4 and backs up `case.db` first. Version 0.3.0 cannot open a migrated case. See [docs/case-schema-v4.md](docs/case-schema-v4.md).
 
@@ -26,7 +28,7 @@ These are the minimum to run process triage on a local raw dump.
 | What | You need |
 |------|----------|
 | Host | Windows 10 or 11 (x64), or macOS. On Windows, Microsoft Edge WebView2. Current Windows 10 and 11 already include it. |
-| VolTrace DFIR | The installer you were given. On Windows that is `VolTrace DFIR_0.4.0_x64-setup.exe`. On Mac it is `VolTrace DFIR.app`, or the DMG that contains it. |
+| VolTrace DFIR | The installer you were given. On Windows that is `VolTrace DFIR_0.4.1_x64-setup.exe`. On Mac it is `VolTrace DFIR.app`, or the DMG that contains it. |
 | Volatility 3 | A separate install. VolTrace DFIR does not include Volatility, Python, Rust, or Node. On Windows select `vol.exe`. On Mac select the `vol` executable. Select the Volatility 3 executable. The Volatility 2 `volatility.exe` has its own setting. |
 | Memory image | A Windows raw physical memory dump on the same computer as the app. The dump is hashed in place and stays where it is. VolTrace DFIR does not convert E01, AFF4, or hibernation files. |
 | Machine folder | A writable folder for the saved Volatility path and the symbol cache: `C:\ProgramData\VolTrace` on Windows, or `/Library/Application Support/VolTrace` on Mac. Creating the Mac folder can require an administrator the first time. |
@@ -84,7 +86,7 @@ The steps are the same on Windows and Mac.
 1. Create a case, or open one.
 2. Choose the Volatility 3 executable in **Settings**.
 3. Press **Choose image** and select a raw dump on this computer. Wait until it is hashed. The dump stays where it is and is not copied into the case.
-4. Press **Run analysis**, pick plugins, and start them. They run one after another. If one fails, the rest still run.
+4. Press **Run analysis**, pick plugins, and start them. They run one after another. If one fails, the rest still run. To end them early, open **Activity** and press **Stop**.
 5. Start on **Overview**: it lists flagged processes with the reason for each flag, and what has been checked.
 6. Select any row to see why it was flagged, its process, and its source.
 7. Build **Trace** to see how the evidence is linked. **Export case** writes the frozen bundle.
@@ -99,6 +101,9 @@ An empty table does not always mean a clean result, so each entry says which it 
 | None | The plugin ran and found nothing |
 | Not run | Nothing has looked for this yet |
 | Failed | The last run failed. Any rows shown are from an earlier run |
+| Unsupported | The plugin cannot read this version of Windows, so nothing was checked |
+| Stopped | You stopped the last run. Any rows shown are from an earlier run |
+| Interrupted | The app closed during the last run. Any rows shown are from an earlier run |
 | Older | An older app version read these rows. Use **Read stored output again**, or run the plugin again |
 | Out of date | Trace was built before the newest results |
 
@@ -115,7 +120,7 @@ Flags are leads to check, not verdicts. Each one shows its reason and a severity
 | Injection | High or medium | `malfind` reported private executable memory. High when it starts with an MZ header |
 | Multiple | Medium | More than one running copy of `smss.exe`, `wininit.exe`, `lsass.exe`, `services.exe`, or `lsm.exe`. Exited copies do not count |
 | Unusual path | Medium or low | The program ran from a temporary, recycle bin, `Users\Public`, or `PerfLogs` folder, or a script host was given a file there. Low when it ran from AppData, as many normal apps do |
-| Loader | Medium or low | A mapped file is missing from the loader's module lists. The main program's normal absence from the init list is ignored. Low for DLLs in Windows system folders |
+| Loader | Medium or low | A mapped file is missing from the loader's module lists. The main program's normal absence from the init list is ignored. Low for files in Windows system folders and DLLs whose file name could not be read. Not used when none of a process's modules are listed, because its lists could not be read |
 | Network | Info | The process has connections to public or private addresses |
 | WOW64, Exited | Info | A 32-bit process on 64-bit Windows, or a process that has ended |
 
@@ -245,6 +250,8 @@ Targets are NSIS on Windows and `.app` / DMG on macOS (`src-tauri/tauri.conf.jso
 ```bash
 cargo test --workspace
 ```
+
+The tests use a small stand-in for Volatility, so they need no memory image. They also run on macOS and Windows for each pull request.
 
 ### Layout
 

@@ -8,7 +8,7 @@ export type Flag = { label: string; severity: Severity; reason: string; weight: 
 /** The process a row belongs to. "candidate" means the match is uncertain. */
 export type ProcessLink = { id: string; confidence: "direct" | "candidate"; note?: string | null };
 
-export type CoverageStatus = "not_run" | "running" | "found" | "empty" | "failed" | "interrupted";
+export type CoverageStatus = "not_run" | "running" | "found" | "empty" | "failed" | "interrupted" | "stopped" | "unsupported";
 
 export type Coverage = {
   key: string;
@@ -526,6 +526,7 @@ export const api = {
   status: (dir: string) => invoke<CaseStatus>("case_status", { dir }),
   dismissError: (dir: string) => invoke<void>("dismiss_error", { dir }),
   rawRow: (dir: string, dataset: string, rowId: number) => invoke<string | null>("raw_row", { dir, dataset, rowId }),
+  stopJob: (dir: string) => invoke<boolean>("stop_job", { dir }),
   reprocess: (dir: string) => invoke<void>("begin_reprocess", { dir }),
   ingestLocal: (dir: string, dump: string, replace: boolean) =>
     invoke<void>("begin_ingest_local", { dir, dump, replace }),

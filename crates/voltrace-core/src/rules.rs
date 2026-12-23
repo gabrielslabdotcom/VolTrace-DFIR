@@ -128,6 +128,13 @@ pub fn normalize_path(path: &str) -> String {
             text = format!(r"\windows{rest}");
         }
     }
+    for (variable, folder) in
+        [("%programfiles%", r"\program files"), ("%programfiles(x86)%", r"\program files (x86)")]
+    {
+        if let Some(rest) = text.strip_prefix(variable) {
+            text = format!("{folder}{rest}");
+        }
+    }
     if let Some(rest) = text.strip_prefix(r"\device\") {
         text = rest.find('\\').map(|at| rest[at..].to_string()).unwrap_or_default();
     }
@@ -216,30 +223,44 @@ pub fn repeated_singletons(processes: &[ProcessRow]) -> HashMap<String, usize> {
     counts
 }
 
-/// Processes whose 32-bit module list could not be read. Every 32-bit module
-/// then looks unlinked, so the absence means nothing.
-pub fn unreadable_wow64_lists(rows: &[LdrModuleRow]) -> HashSet<i64> {
-    let mut linked: HashMap<i64, bool> = HashMap::new();
+/// Processes whose module lists could not be read. Every module then looks
+/// unlinked, so the absence means nothing. This happens to the lists of 32-bit
+/// modules, and to all lists of suspended apps whose memory was paged out.
+pub fn unreadable_module_lists(rows: &[LdrModuleRow]) -> HashSet<i64> {
+    // A few unlinked modules can be real. A whole process of them is not.
+    const ENOUGH: usize = 5;
+    let mut wow64: HashMap<i64, bool> = HashMap::new();
+    let mut any: HashMap<i64, (usize, bool)> = HashMap::new();
     for row in rows {
         let Some(pid) = row.pid else { continue };
+        let listed = row.in_load == Some(true) || row.in_mem == Some(true);
+        let all = any.entry(pid).or_default();
+        all.0 += 1;
+        all.1 |= listed || row.in_init == Some(true);
         let path = normalize_path(row.mapped_path.as_deref().unwrap_or(""));
         if path.contains(r"\syswow64\") {
-            *linked.entry(pid).or_default() |= row.in_load == Some(true) || row.in_mem == Some(true);
+            *wow64.entry(pid).or_default() |= listed;
         }
     }
-    linked.into_iter().filter(|(_, linked)| !linked).map(|(pid, _)| pid).collect()
+    let wow64 = wow64.into_iter().filter(|(_, listed)| !listed).map(|(pid, _)| pid);
+    let any = any.into_iter().filter(|(_, (count, listed))| *count >= ENOUGH && !listed).map(|(pid, _)| pid);
+    wow64.chain(any).collect()
 }
 
 /// Judge one `ldrmodules` row.
-pub fn loader_flag(row: &LdrModuleRow, wow64_unreadable: bool) -> Option<Flag> {
+pub fn loader_flag(row: &LdrModuleRow, unreadable: bool) -> Option<Flag> {
     let (load, init, mem) = (row.in_load?, row.in_init?, row.in_mem?);
     let Some(mapped) = row.mapped_path.as_deref().filter(|path| !path.trim().is_empty()) else {
         return (load && mem).then(|| {
+            // Only the main program is missing from the initialization list.
+            if init {
+                return Flag::new("LOADER", "low", 0, "A listed DLL whose file name could not be read");
+            }
             Flag::new(
                 "LOADER",
                 "medium",
                 16,
-                "A listed module has no file behind it in memory, as in a replaced image",
+                "The main program has no file behind it in memory, as when it was replaced",
             )
         });
     };
@@ -254,7 +275,7 @@ pub fn loader_flag(row: &LdrModuleRow, wow64_unreadable: bool) -> Option<Flag> {
         return None;
     }
     if !load && !mem {
-        if wow64_unreadable && !init {
+        if unreadable && !init {
             return None;
         }
         let process = row.process.as_deref().unwrap_or("").to_ascii_lowercase();
@@ -268,7 +289,17 @@ pub fn loader_flag(row: &LdrModuleRow, wow64_unreadable: bool) -> Option<Flag> {
         }
         let system = [r"\system32\", r"\syswow64\", r"\winsxs\", r"\assembly\"]
             .iter()
-            .any(|dir| path.contains(dir));
+            .any(|dir| path.contains(dir))
+            || [
+                r"\windows\systemresources\",
+                r"\windows\systemapps\",
+                r"\windows\globalization\",
+                r"\windows\shellcomponents\",
+                r"\windows\shellexperiences\",
+            ]
+            .iter()
+            .any(|dir| path.starts_with(dir))
+            || (path.starts_with(r"\windows\fonts\") && [".fon", ".ttf", ".ttc"].iter().any(|end| file.ends_with(end)));
         return Some(if system {
             Flag::new(
                 "LOADER",
@@ -586,8 +617,23 @@ mod tests {
     fn a_wow64_list_that_was_read_is_still_judged() {
         let read = loader("app.exe", Some(r"\Windows\SysWOW64\kernel32.dll"), true, true, true);
         let unread = loader("app.exe", Some(r"\Windows\SysWOW64\kernel32.dll"), false, false, false);
-        assert!(unreadable_wow64_lists(&[read, unread.clone()]).is_empty());
-        assert!(unreadable_wow64_lists(&[unread]).contains(&10));
+        assert!(unreadable_module_lists(&[read, unread.clone()]).is_empty());
+        assert!(unreadable_module_lists(&[unread]).contains(&10));
+        // A suspended app: nothing at all is listed. One stray row is not enough.
+        let app = || loader("app.exe", Some(r"\Program Files\App\a.dll"), false, false, false);
+        assert!(unreadable_module_lists(&[app(), app(), app(), app(), app()]).contains(&10));
+        assert!(unreadable_module_lists(&[app()]).is_empty());
+    }
+
+    #[test]
+    fn windows_resources_and_unreadable_names_are_low() {
+        for path in [r"\Windows\SystemResources\shell32.dll.mun", r"\Windows\Fonts\vgasys.fon"] {
+            assert!(!notable(&loader_flag(&loader("a.exe", Some(path), false, false, false), false).unwrap()));
+        }
+        for path in [r"\Windows\Fonts\evil.dll", r"\Users\a\windows\systemapps\evil.dll"] {
+            assert!(notable(&loader_flag(&loader("a.exe", Some(path), false, false, false), false).unwrap()));
+        }
+        assert!(!notable(&loader_flag(&loader("a.exe", None, true, true, true), false).unwrap()));
     }
 
     #[test]

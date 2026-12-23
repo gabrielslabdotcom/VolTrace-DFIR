@@ -1,5 +1,6 @@
 mod parse;
 mod run;
+mod stop;
 
 pub use parse::{
     parse_banner, parse_command_lines, parse_connections, parse_console_text, parse_consoles_text,
@@ -9,3 +10,4 @@ pub use run::{
     ingest_local, reprocess, run_job, run_job_with_pid, run_selected, save_volatility, save_volatility2,
     configured_volatility, configured_volatility2, saved_volatility, saved_volatility2, BridgeError, JobKind,
 };
+pub use stop::{stop, stop_all, Stoppable};

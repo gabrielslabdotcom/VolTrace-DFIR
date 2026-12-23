@@ -14,8 +14,8 @@ use crate::case::{
 use crate::trace::app_version;
 
 pub const IDENTITY_VERSION: &str = "v1";
-pub const PARSER_VERSION: &str = "2";
-pub const RULESET_VERSION: &str = "2";
+pub const PARSER_VERSION: &str = "3";
+pub const RULESET_VERSION: &str = "3";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

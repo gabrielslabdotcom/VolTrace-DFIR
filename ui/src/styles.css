@@ -144,7 +144,7 @@ aside { flex: none; max-width: 32vw; overflow-y: auto; background: var(--panel);
 .search kbd { position: absolute; right: 7px; font: 11px var(--mono); color: var(--soft); border: 1px solid var(--line); border-radius: 3px; padding: 0 4px; pointer-events: none; }
 .search input:focus + kbd, .search input:not(:placeholder-shown) + kbd { display: none; }
 .tally { margin-left: auto; color: var(--soft); font-variant-numeric: tabular-nums; }
-.choice { display: inline-flex; border: 1px solid var(--line); border-radius: 5px; overflow: hidden; }
+.choice { display: inline-flex; min-height: 28px; justify-self: start; border: 1px solid var(--line); border-radius: 5px; overflow: hidden; }
 .choice button { border: 0; border-radius: 0; background: var(--panel); min-height: 26px; padding: 2px 9px; }
 .choice button + button { border-left: 1px solid var(--line); }
 .choice button[aria-pressed="true"] { background: var(--selected); font-weight: 600; }
@@ -299,3 +299,9 @@ fieldset + fieldset { border-top: 1px solid var(--line); padding-top: 14px; }
 
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
 @media (prefers-contrast: more) { :root { --line: var(--strong-line); --soft: var(--text); } }
+.stop-row { display: flex; align-items: center; gap: 16px; padding-bottom: 12px; margin-bottom: 12px; border-bottom: 1px solid var(--line); }
+.stop-row p { flex: 1; margin: 0; }
+[data-status="stopped"] > i, [data-status="stopped"] > td > i { background: var(--medium); border-radius: 0; }
+[data-status="unsupported"] > i, [data-status="unsupported"] > td > i { background: none; border: 1.5px solid var(--medium); border-radius: 0; }
+nav em { white-space: nowrap; }
+nav em:is([data-status="stopped"], [data-status="unsupported"]) { color: var(--medium); }

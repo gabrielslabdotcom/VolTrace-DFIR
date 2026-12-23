@@ -73,7 +73,7 @@ function CaseWindow({ dir, onClose, setup, loadSetup, dialog, setDialog, appeara
   const busy = Boolean(status?.busy);
   const revision = status?.revision ?? "";
   const spec = tableFor(view);
-  const needsVolatility = snap?.image?.transport !== "ssh" && !setup.vol3;
+  const needsVolatility = !setup.vol3;
   const rowHeight = appearance.density === "compact" ? 28 : 36;
 
   const go = useCallback((next: ViewId, id?: string) => {
@@ -270,7 +270,7 @@ function CaseWindow({ dir, onClose, setup, loadSetup, dialog, setDialog, appeara
       </div>
 
       {dialog?.kind === "run" && snap && <RunDialog snap={snap} initial={dialog.jobs} volatility2={setup.vol2} onClose={() => setDialog(null)} onRun={(kinds) => { setDialog(null); void run(kinds); }} />}
-      {dialog?.kind === "activity" && <ActivityDialog jobs={snap?.jobs ?? []} onClose={() => setDialog(null)} />}
+      {dialog?.kind === "activity" && <ActivityDialog jobs={snap?.jobs ?? []} running={busy ? status?.running ?? null : null} onStop={() => attempt(null, async () => { if (await api.stopJob(dir)) return; setDialog(null); throw new Error("This job was not started from this window, so it cannot be stopped here."); })} onClose={() => setDialog(null)} />}
       {dialog?.kind === "replace" && <ReplaceDialog path={dialog.path} onClose={() => setDialog(null)} onReplace={() => { setDialog(null); void useImage(dialog.path, true); }} />}
       {dialog?.kind === "settings" && (
         <SettingsDialog dir={dir} snap={snap} volatility={setup.vol3} volatility2={setup.vol2} config={setup.ai} hasKey={setup.hasKey} version={setup.version} busy={busy}
@@ -292,7 +292,7 @@ function CaseWindow({ dir, onClose, setup, loadSetup, dialog, setDialog, appeara
     if (item.id === "report") return narrative?.stale ? <em data-status="outdated">Out of date</em> : null;
     if (!item.datasets.length) return null;
     const state = combinedStatus(coverageFor(snap, item.datasets));
-    const text = { running: "Running", failed: "Failed", interrupted: "Interrupted", not_run: "Not run", empty: "None", outdated: "", found: "" }[state];
+    const text = { running: "Running", failed: "Failed", interrupted: "Interrupted", stopped: "Stopped", unsupported: "Unsupported", not_run: "Not run", empty: "None", outdated: "", found: "" }[state];
     const flagged = item.id === "loader" ? (index.entries.get("loader") ?? []).filter(({ row }) => suspicious((row as LdrModuleRow).flags)).length : null;
     const total = index.entries.get(item.id)?.length ?? 0;
     return (

@@ -1,36 +1,15 @@
 //! Drives the real CLI against a stand-in for Volatility 3 that replays fixed
 //! output. Column names match Volatility 3 2.28.
-#![cfg(unix)]
+
+mod common;
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
 use voltrace_core::{load_trace_graph, Case, Snapshot};
 
-const FAKE_VOLATILITY: &str = r#"#!/bin/sh
-here=$(dirname "$0")
-plugin=""
-key=""
-while [ $# -gt 0 ]; do
-  case "$1" in
-    windows.*) plugin="$1" ;;
-    --key) shift; key=".$(printf '%s' "$1" | tr '\\' '_')" ;;
-  esac
-  shift
-done
-file="$here/$plugin$key.json"
-if [ -f "$here/$plugin.fail" ]; then echo "Unable to validate the plugin requirements" >&2; exit 1; fi
-if [ ! -f "$file" ]; then
-  if [ -n "$key" ]; then file="$here/empty.json"; else
-    echo "volatility: error: argument PLUGIN: invalid choice $plugin (choose from windows.pslist)" >&2; exit 2
-  fi
-fi
-echo "Volatility 3 Framework 2.28.0"
-echo
-cat "$file"
-"#;
+const VOL: &str = if cfg!(windows) { "fake/vol.exe" } else { "fake/vol" };
 
 struct Lab {
     dir: tempfile::TempDir,
@@ -40,8 +19,7 @@ impl Lab {
     fn new() -> Self {
         let lab = Self { dir: tempfile::tempdir().unwrap() };
         fs::create_dir(lab.path("fake")).unwrap();
-        fs::write(lab.path("fake/vol"), FAKE_VOLATILITY).unwrap();
-        fs::set_permissions(lab.path("fake/vol"), fs::Permissions::from_mode(0o755)).unwrap();
+        common::install_stand_in(&lab.path("fake"));
         fs::write(lab.path("image.raw"), vec![7u8; 4096]).unwrap();
         for (plugin, json) in FIXTURES {
             lab.plugin(plugin, json);
@@ -64,7 +42,7 @@ impl Lab {
             .args(args)
             .current_dir(self.dir.path())
             .env("VOLTRACE_HOME", self.path("home"))
-            .env("VOLTRACE_VOL3", self.path("fake/vol"))
+            .env("VOLTRACE_VOL3", self.path(VOL))
             .env_remove("VOLTRACE_VOL2")
             .output()
             .unwrap()
@@ -101,7 +79,6 @@ fn status_of<'a>(snap: &'a Snapshot, key: &str) -> &'a voltrace_core::Coverage {
 }
 
 const FIXTURES: &[(&str, &str)] = &[
-    ("empty", "[]"),
     ("windows.info", r#"[{"Variable":"Is64Bit","Value":"True"},{"Variable":"Major/Minor","Value":"15.19041"},{"Variable":"SystemTime","Value":"2024-03-01 12:00:00+00:00"}]"#),
     ("windows.pslist", r#"[
       {"PID":4,"PPID":0,"ImageFileName":"System","Offset(V)":4096,"Threads":100,"Handles":null,"SessionId":null,"Wow64":false,"CreateTime":"2024-03-01T08:00:00+00:00","ExitTime":null},
@@ -295,6 +272,12 @@ fn a_failed_run_keeps_the_earlier_rows_and_says_so() {
     lab.plugin("windows.netstat", "[]");
     lab.ok(&["netscan", "case"]);
     assert_eq!(status_of(&lab.snapshot(), "network").status, "empty");
+
+    // netstat sees less than netscan, so its rows come with a warning.
+    lab.plugin("windows.netstat", r#"[{"Proto":"TCPv4","LocalAddr":"0.0.0.0","LocalPort":445,"ForeignAddr":"0.0.0.0","ForeignPort":0,"State":"LISTENING","PID":4,"Owner":"System"}]"#);
+    lab.ok(&["netscan", "case"]);
+    let gaps = voltrace_core::detect_gaps(&lab.snapshot());
+    assert!(gaps.iter().any(|gap| gap.message.contains("may be incomplete")));
 }
 
 #[test]
@@ -358,7 +341,7 @@ fn reprocess_reads_stored_output_without_volatility() {
     lab.ok(&["extended", "case"]);
     lab.ok(&["persistence", "case"]);
     let before = lab.snapshot();
-    fs::remove_file(lab.path("fake/vol")).unwrap();
+    fs::remove_file(lab.path(VOL)).unwrap();
     lab.ok(&["reprocess", "case"]);
     let after = lab.snapshot();
     let ids = |snap: &Snapshot| {
@@ -397,4 +380,50 @@ fn a_new_process_list_keeps_hidden_processes_until_the_next_scan() {
     lab.plugin("windows.malware.psxview", "[]");
     lab.ok(&["pslist", "case"]);
     assert!(lab.snapshot().processes.iter().all(|row| !row.hidden));
+}
+
+#[test]
+fn an_unsupported_image_is_not_reported_as_nothing_found() {
+    let lab = Lab::new();
+    lab.ok(&["pslist", "case"]);
+    let refusal = "NotImplementedError: This version of Windows is not supported: 10.0 15.99999!";
+    let traceback = format!("  File \"netscan.py\", line 318, in determine_tcpip_version\n    raise NotImplementedError(\n{refusal}");
+    fs::write(lab.path("fake/windows.netscan.fail"), &traceback).unwrap();
+    fs::write(lab.path("fake/windows.netstat.fail"), &traceback).unwrap();
+    let error = lab.fails(&["netscan", "case"]);
+    assert!(error.contains("does not support this image") && error.contains("15.99999"), "{error}");
+    let snap = lab.snapshot();
+    assert_eq!(status_of(&snap, "network").status, "unsupported");
+    assert_eq!(snap.jobs.last().unwrap().status, "unsupported");
+    assert!(voltrace_core::detect_gaps(&snap).iter().any(|gap| gap.message.contains("does not support this image")));
+
+    // Some plugins only log the reason, then exit normally without rows.
+    lab.plugin("windows.modules", "[]");
+    fs::write(
+        lab.path("fake/windows.modules.stderr"),
+        "WARNING  volatility3.plugins.x: This plugin only supports Windows 10 version 15063+ 64bit Windows memory samples",
+    )
+    .unwrap();
+    lab.fails(&["modules", "case"]);
+    assert_eq!(status_of(&lab.snapshot(), "modules").status, "unsupported");
+
+    // One plugin that works is enough.
+    fs::remove_file(lab.path("fake/windows.netstat.fail")).unwrap();
+    lab.plugin("windows.netstat", "[]");
+    lab.ok(&["netscan", "case"]);
+    assert_eq!(status_of(&lab.snapshot(), "network").status, "empty");
+}
+
+#[test]
+fn a_case_made_over_ssh_opens_but_does_not_run() {
+    let lab = Lab::new();
+    lab.ok(&["modules", "case"]);
+    let db = rusqlite::Connection::open(lab.path("case/case.db")).unwrap();
+    db.execute("UPDATE images SET transport = 'ssh', ssh_host = 'lab', path = 'C:\\\\x.raw'", []).unwrap();
+    assert_eq!(lab.snapshot().modules.len(), 1);
+    assert!(lab.fails(&["modules", "case"]).contains("no longer supports"));
+    // The same image, now on this computer, keeps the results.
+    lab.ok(&["ingest-local", "case", "image.raw"]);
+    assert_eq!(lab.snapshot().modules.len(), 1);
+    lab.ok(&["modules", "case"]);
 }

@@ -1,15 +1,16 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use voltrace_core::{
-    address, data_dir, has_exited, read_pipes, AnalysisRun, Case, CaseError, CaseLock, ProcessRow,
+    address, data_dir, has_exited, read_pipes, AnalysisRun, Case, CaseError, CaseLock, ImageError, ProcessRow,
     SourceArtifact,
 };
 use thiserror::Error;
 
 use crate::parse::{self, ParseError};
+use crate::stop;
 
 #[derive(Debug, Error)]
 pub enum BridgeError {
@@ -21,6 +22,11 @@ pub enum BridgeError {
     NoImage,
     #[error("another job is already running on this case")]
     Busy,
+    #[error("Stopped.")]
+    Stopped,
+    /// The plugin works, but not on this kind of image.
+    #[error("{0}")]
+    Unsupported(String),
     #[error("{0}")]
     Message(String),
 }
@@ -82,9 +88,8 @@ impl JobKind {
 }
 
 struct Engine {
-    transport: String,
+    case_dir: PathBuf,
     dump: String,
-    ssh_host: Option<String>,
 }
 
 /// Finished plugin process.
@@ -191,21 +196,36 @@ fn open_locked(case_dir: &Path) -> Result<(Case, CaseLock), BridgeError> {
 
 /// Report every failure in a batch, not only the first.
 fn all(results: Vec<Result<(), BridgeError>>) -> Result<(), BridgeError> {
-    let mut errors: Vec<BridgeError> = results.into_iter().filter_map(Result::err).collect();
+    let mut stopped = false;
+    let mut errors: Vec<BridgeError> = results
+        .into_iter()
+        .filter_map(Result::err)
+        .filter(|error| {
+            let stop = matches!(error, BridgeError::Stopped);
+            stopped |= stop;
+            !stop
+        })
+        .collect();
     match errors.len() {
+        0 if stopped => Err(BridgeError::Stopped),
         0 => Ok(()),
         1 => Err(errors.remove(0)),
-        _ => Err(BridgeError::Message(
-            errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"),
-        )),
+        _ => {
+            let unsupported = errors.iter().all(|error| matches!(error, BridgeError::Unsupported(_)));
+            let text = errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
+            Err(if unsupported { BridgeError::Unsupported(text) } else { BridgeError::Message(text) })
+        }
     }
 }
 
 /// Catch a dump that was moved, or changed since it was hashed.
 fn check_image(case: &Case) -> Result<(), BridgeError> {
     let image = case.image()?.ok_or(BridgeError::NoImage)?;
-    if image.transport == "ssh" {
-        return Ok(());
+    if image.transport != "local" {
+        return Err(BridgeError::Message(
+            "This case uses an image on another computer over SSH, which VolTrace no longer supports. The stored results can still be read. To run plugins, choose a local copy of the image."
+                .into(),
+        ));
     }
     let size = std::fs::metadata(&image.path)
         .map_err(|error| BridgeError::Message(format!("Cannot read the memory image {}: {error}", image.path)))?
@@ -264,6 +284,9 @@ fn record<'a>(
     plugin: &str,
     collect: impl FnOnce(&mut Session<'a>) -> Result<(), BridgeError>,
 ) -> Result<(), BridgeError> {
+    if stop::stopped(case.dir()) {
+        return Err(BridgeError::Stopped);
+    }
     let engine = engine(case)?;
     let job = case.start_job(kind, plugin)?;
     let run = case.begin_analysis_run(Some(job), kind, Some(plugin), None, None)?;
@@ -285,6 +308,8 @@ fn record<'a>(
     let (outcome, exit) = match &stored {
         Ok(_) => ("succeeded", 0),
         Err(BridgeError::Parse(_)) => ("parse_failed", session.last_status),
+        Err(BridgeError::Stopped) => ("stopped", session.last_status),
+        Err(BridgeError::Unsupported(_)) => ("unsupported", session.last_status),
         Err(_) => ("failed", session.last_status),
     };
     let mut detail = serde_json::json!({ "kind": kind, "plugin": session.plugins.join(" + ") });
@@ -303,7 +328,10 @@ fn record<'a>(
     }
     // Finish the run first. The UI reloads when the job count changes.
     case.finish_analysis_run(run, outcome, Some(exit), Some(ms))?;
-    let status = if stored.is_ok() { "succeeded" } else { "failed" };
+    let status = match outcome {
+        "succeeded" | "stopped" | "unsupported" => outcome,
+        _ => "failed",
+    };
     case.finish_job(job, status, &session.notes.join("\n\n"), ms)?;
     case.append_audit(
         "analysis_run",
@@ -322,7 +350,7 @@ impl Session<'_> {
     fn vol3(&mut self, slug: &str, names: &[&str], extra: &[&str]) -> Result<PluginRun, BridgeError> {
         let mut last = None;
         for (index, name) in names.iter().enumerate() {
-            let command = self.engine.command(name, extra).map_err(BridgeError::Message)?;
+            let command = self.engine.command(name, extra);
             let (case, job, before) = (self.case, self.job, self.notes.join("\n\n"));
             let run = self.engine.run(name, extra, |log| {
                 let _ = case.update_job_log(job, &format!("{before}\n\n{log}"));
@@ -338,7 +366,7 @@ impl Session<'_> {
     }
 
     fn vol2(&mut self, slug: &str, plugin: &str, json: bool) -> Result<PluginRun, BridgeError> {
-        let (executable, profile) = require_vol2(self.case, &self.engine)?;
+        let (executable, profile) = require_vol2(self.case)?;
         let profile = format!("--profile={profile}");
         let mut args = vec![profile.as_str(), plugin];
         if json {
@@ -378,6 +406,11 @@ impl Session<'_> {
         mut run: PluginRun,
     ) -> Result<PluginRun, BridgeError> {
         run.plugin = plugin.to_string();
+        // Some plugins log why they could not work, then exit normally with no
+        // rows. That is not the same as finding nothing.
+        if run.status == 0 && parse::no_rows(&run.stdout) && parse::gave_up(&run.stderr) {
+            run.status = 1;
+        }
         self.last_status = run.status;
         self.commands.push(command);
         self.plugins.push(plugin.to_string());
@@ -393,6 +426,9 @@ impl Session<'_> {
             self.case.persist_plugin_artifacts(self.run, self.job, slug, &run.raw_stdout, &run.stderr)?;
         if !run.stderr.trim().is_empty() {
             self.notes.push(run.stderr.trim().to_string());
+        }
+        if stop::stopped(self.case.dir()) {
+            return Err(BridgeError::Stopped);
         }
         if run.replaced {
             self.notes.push(format!(
@@ -421,6 +457,9 @@ fn succeeded(run: PluginRun) -> Result<PluginRun, BridgeError> {
             "That executable is Volatility 2. Choose a Volatility 3 executable for Volatility 3, and set this one as Volatility 2."
                 .into(),
         ));
+    }
+    if let Some(reason) = parse::unsupported(&run.stderr) {
+        return Err(BridgeError::Unsupported(format!("{} does not support this image. {reason}", run.plugin)));
     }
     // The full output is in the job log. The end of it usually names the cause.
     let output = if run.stderr.trim().is_empty() { &run.stdout } else { &run.stderr };
@@ -458,7 +497,7 @@ fn run_processes(case: &Case) -> Result<(), BridgeError> {
         }
         // Volatility 2 can read images that Volatility 3 has no symbols for.
         let no_symbols = listed.status == 0 || parse::symbol_failure(&listed.stderr, listed.status);
-        if !no_symbols || require_vol2(case, &session.engine).is_err() {
+        if !no_symbols || require_vol2(case).is_err() {
             succeeded(listed)?;
             return Err(BridgeError::Message("Volatility 3 did not return a process list.".into()));
         }
@@ -498,7 +537,7 @@ fn run_network(case: &Case) -> Result<(), BridgeError> {
         let scan = session.vol3("netscan", &["windows.netscan"], &[])?;
         let rows = parse::parse_connections(&scan.stdout, "volatility3");
         if scan.status == 0 && rows?.is_empty() {
-            session.notes.push("netscan found nothing. Trying netstat.".into());
+            session.notes.push("netscan found nothing, which can mean it cannot read this Windows build. Trying netstat, which can miss active and closed connections.".into());
         } else if scan.status == 0 {
             return Ok(());
         }
@@ -577,7 +616,7 @@ fn run_keys(case: &Case) -> Result<(), BridgeError> {
 
 fn run_consoles(case: &Case) -> Result<(), BridgeError> {
     record(case, "consoles", "windows.cmdscan + windows.consoles", |session| {
-        if require_vol2(case, &session.engine).is_ok() {
+        if require_vol2(case).is_ok() {
             succeeded(session.vol2("vol2_consoles", "consoles", false)?)?;
             return Ok(());
         }
@@ -596,9 +635,7 @@ fn run_consoles(case: &Case) -> Result<(), BridgeError> {
 
 fn run_suggest_profile(case: &Case) -> Result<(), BridgeError> {
     record(case, "suggest", "imageinfo", |session| {
-        let executable = session
-            .engine
-            .vol2_executable()
+        let executable = configured_volatility2()
             .ok_or_else(|| BridgeError::Message("Choose Volatility 2 in Settings.".into()))?;
         succeeded(session.vol2_args("vol2_imageinfo", "imageinfo", &executable, &["imageinfo"])?)?;
         Ok(())
@@ -626,9 +663,8 @@ fn vol2_profile(case: &Case) -> Result<Option<String>, BridgeError> {
         .filter(|value| !value.trim().is_empty()))
 }
 
-fn require_vol2(case: &Case, engine: &Engine) -> Result<(String, String), BridgeError> {
-    let executable = engine
-        .vol2_executable()
+fn require_vol2(case: &Case) -> Result<(String, String), BridgeError> {
+    let executable = configured_volatility2()
         .ok_or_else(|| BridgeError::Message("Choose Volatility 2 in Settings.".into()))?;
     let profile = vol2_profile(case)?.ok_or_else(|| {
         BridgeError::Message("Choose a Volatility 2 profile for this image in Settings.".into())
@@ -873,6 +909,7 @@ pub fn reprocess(case_dir: &Path) -> Result<(), BridgeError> {
     let result = reprocess_all(&case, job);
     let (status, log) = match &result {
         Ok(log) => ("succeeded", log.clone()),
+        Err(BridgeError::Stopped) => ("stopped", "Stopped. Results already read again were kept.".into()),
         Err(error) => ("failed", error.to_string()),
     };
     case.finish_job(job, status, &log, elapsed(started))?;
@@ -908,6 +945,9 @@ fn reprocess_all(case: &Case, job: i64) -> Result<String, BridgeError> {
     let mut lines = Vec::new();
     let mut failures = 0;
     for old in &plan {
+        if stop::stopped(case.dir()) {
+            return Err(BridgeError::Stopped);
+        }
         match reprocess_run(case, job, old, &artifacts[&old.id]) {
             Ok(summary) => lines.push(format!("{}: {summary}", old.kind)),
             Err(error) => {
@@ -1063,192 +1103,68 @@ fn resolve_local_vol3(saved: Option<String>, configured: Option<String>) -> Stri
 fn engine(case: &Case) -> Result<Engine, BridgeError> {
     let image = case.image()?.ok_or(BridgeError::NoImage)?;
     Ok(Engine {
-        transport: image.transport,
+        case_dir: case.dir().to_path_buf(),
         dump: image.path,
-        ssh_host: image.ssh_host,
     })
 }
 
 impl Engine {
-    fn require_ssh_host(&self) -> Result<String, String> {
-        match &self.ssh_host {
-            Some(host) if !host.trim().is_empty() => Ok(host.clone()),
-            _ => Err("SSH image is missing ssh_host.".into()),
-        }
+    fn vol3(&self) -> String {
+        resolve_local_vol3(saved_volatility(), std::env::var("VOLTRACE_VOL3").ok())
     }
 
-    fn vol3(&self) -> Result<String, String> {
-        if self.transport == "ssh" {
-            match std::env::var("VOLTRACE_SSH_VOL3") {
-                Ok(path) if !path.trim().is_empty() => Ok(path.trim().to_string()),
-                _ => Err(
-                    "Set VOLTRACE_SSH_VOL3 to the Volatility 3 executable on the SSH host.".into(),
-                ),
-            }
-        } else {
-            Ok(resolve_local_vol3(
-                saved_volatility(),
-                std::env::var("VOLTRACE_VOL3").ok(),
-            ))
-        }
-    }
-
-    fn vol2_executable(&self) -> Option<String> {
-        if self.transport == "ssh" {
-            trimmed_path(std::env::var("VOLTRACE_SSH_VOL2").ok())
-        } else {
-            configured_volatility2()
-        }
-    }
-
-    fn command(&self, plugin: &str, extra: &[&str]) -> Result<String, String> {
-        let vol3 = self.vol3()?;
-        let mut parts = vec![
-            vol3,
+    /// Everything after the executable.
+    fn vol3_args(&self, plugin: &str, extra: &[&str]) -> Vec<String> {
+        let cache = data_dir();
+        let mut args = vec![
             "-f".into(),
             self.dump.clone(),
             "-r".into(),
             "json".into(),
             "--cache-path".into(),
-            self.cache_path(),
+            cache.display().to_string(),
             "-s".into(),
-            self.symbol_path(),
+            cache.join("symbols").display().to_string(),
             plugin.into(),
         ];
-        parts.extend(extra.iter().map(|part| (*part).to_string()));
-        Ok(parts.join(" "))
+        args.extend(extra.iter().map(|part| (*part).to_string()));
+        args
     }
 
-    fn cache_path(&self) -> String {
-        if self.transport == "ssh" {
-            r"C:\ProgramData\VolTrace".to_string()
-        } else {
-            data_dir().display().to_string()
-        }
-    }
-
-    fn symbol_path(&self) -> String {
-        std::path::Path::new(&self.cache_path())
-            .join("symbols")
-            .display()
-            .to_string()
-    }
-
-    fn ensure_cache_dir(&self) -> Result<(), String> {
-        let path = self.symbol_path();
-        if self.transport == "ssh" {
-            let host = self.require_ssh_host()?;
-            let remote = format!("cmd /c if not exist {path} mkdir {path}");
-            let output = Command::new("ssh")
-                .arg("-o")
-                .arg("BatchMode=yes")
-                .arg("-o")
-                .arg("ConnectTimeout=20")
-                .arg(&host)
-                .arg(&remote)
-                .output()
-                .map_err(|err| format!("could not create Volatility cache at {path}: {err}"))?;
-            if !output.status.success() {
-                let detail = String::from_utf8_lossy(&output.stderr);
-                return Err(format!("could not create Volatility cache at {path}: {detail}"));
-            }
-            Ok(())
-        } else {
-            std::fs::create_dir_all(&path)
-                .map_err(|err| format!("could not create Volatility cache at {path}: {err}"))
-        }
+    /// The command as recorded for the analyst, quoted where needed.
+    fn command(&self, plugin: &str, extra: &[&str]) -> String {
+        std::iter::once(self.vol3())
+            .chain(self.vol3_args(plugin, extra))
+            .map(|part| if part.contains(' ') { format!("\"{part}\"") } else { part })
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     fn run(&self, plugin: &str, extra: &[&str], on_log: impl FnMut(&str)) -> PluginRun {
-        if let Err(message) = self.ensure_cache_dir() {
-            return PluginRun::failed(message);
+        let symbols = data_dir().join("symbols");
+        if let Err(error) = std::fs::create_dir_all(&symbols) {
+            return PluginRun::failed(format!(
+                "could not create Volatility cache at {}: {error}",
+                symbols.display()
+            ));
         }
-        let command = match self.command(plugin, extra) {
-            Ok(command) => command,
-            Err(message) => {
-                return PluginRun::failed(message);
-            }
-        };
-        let result = if self.transport == "ssh" {
-            let host = match self.require_ssh_host() {
-                Ok(host) => host,
-                Err(message) => {
-                    return PluginRun::failed(message);
-                }
-            };
-            let mut cmd = Command::new("ssh");
-            cmd.arg("-o")
-                .arg("BatchMode=yes")
-                .arg("-o")
-                .arg("ConnectTimeout=20")
-                .arg(&host)
-                .arg(&command);
-            run_process(cmd, on_log)
-        } else {
-            let vol3 = match self.vol3() {
-                Ok(path) => path,
-                Err(message) => {
-                    return PluginRun::failed(message);
-                }
-            };
-            let mut cmd = Command::new(&vol3);
-            cmd.arg("-f")
-                .arg(&self.dump)
-                .arg("-r")
-                .arg("json")
-                .arg("--cache-path")
-                .arg(self.cache_path())
-                .arg("-s")
-                .arg(self.symbol_path())
-                .arg(plugin);
-            for arg in extra {
-                cmd.arg(arg);
-            }
-            run_process(cmd, on_log)
-        };
-        match result {
-            Ok(run) => run,
-            Err(message) => PluginRun::failed(message),
-        }
+        let mut command = Command::new(self.vol3());
+        command.args(self.vol3_args(plugin, extra));
+        self.finish(command, on_log)
     }
 
     fn run_vol2_args(&self, executable: &str, args: &[&str], on_log: impl FnMut(&str)) -> PluginRun {
-        let result = if self.transport == "ssh" {
-            let host = match self.require_ssh_host() {
-                Ok(host) => host,
-                Err(message) => {
-                    return PluginRun::failed(message);
-                }
-            };
-            let mut command = format!("\"{executable}\" -f \"{}\"", self.dump);
-            for arg in args {
-                command.push(' ');
-                command.push_str(arg);
-            }
-            let mut cmd = Command::new("ssh");
-            cmd.arg("-o")
-                .arg("BatchMode=yes")
-                .arg("-o")
-                .arg("ConnectTimeout=20")
-                .arg(&host)
-                .arg(&command);
-            run_process(cmd, on_log)
-        } else {
-            let mut cmd = Command::new(executable);
-            cmd.arg("-f").arg(&self.dump);
-            for arg in args {
-                cmd.arg(arg);
-            }
-            run_process(cmd, on_log)
-        };
-        match result {
-            Ok(run) => run,
-            Err(message) => PluginRun::failed(message),
-        }
+        let mut command = Command::new(executable);
+        command.arg("-f").arg(&self.dump).args(args);
+        self.finish(command, on_log)
+    }
+
+    fn finish(&self, command: Command, on_log: impl FnMut(&str)) -> PluginRun {
+        run_process(&self.case_dir, command, on_log).unwrap_or_else(PluginRun::failed)
     }
 }
 
-fn run_process(mut command: Command, on_log: impl FnMut(&str)) -> Result<PluginRun, String> {
+fn run_process(case_dir: &Path, mut command: Command, on_log: impl FnMut(&str)) -> Result<PluginRun, String> {
     // Without this, Windows Python writes the ANSI code page and drops characters.
     command
         .env("PYTHONIOENCODING", "utf-8")
@@ -1256,11 +1172,12 @@ fn run_process(mut command: Command, on_log: impl FnMut(&str)) -> Result<PluginR
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    stop::isolate(case_dir, &mut command);
     let mut child = command.spawn().map_err(|error| error.to_string())?;
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let captured = read_pipes(stdout, stderr, on_log);
-    let status = child.wait().map_err(|error| error.to_string())?;
+    let (captured, status) = stop::supervise(case_dir, child, || read_pipes(stdout, stderr, on_log))
+        .map_err(|error| error.to_string())?;
     Ok(PluginRun {
         plugin: String::new(),
         status: status.code().unwrap_or(-1),
@@ -1283,12 +1200,17 @@ pub fn ingest_local(case_dir: &Path, dump: &Path, replace: bool) -> Result<(), B
     let dump = &std::path::absolute(dump).unwrap_or_else(|_| dump.to_path_buf());
     let job = case.start_job("ingest", &format!("hash {}", dump.display()))?;
     let started = Instant::now();
-    let result = case.ingest_local_replacing(dump, replace);
+    let result = case.ingest_local_replacing(dump, replace, &|| stop::stopped(case.dir()));
+    let stopped = matches!(result, Err(CaseError::Image(ImageError::Stopped)));
     let (status, log) = match &result {
+        Err(_) if stopped => ("stopped", "Stopped. The case was not changed.".to_string()),
         Ok(image) => ("succeeded", format!("{} bytes\n{}", image.size, image.sha256)),
         Err(error) => ("failed", error.to_string()),
     };
     case.finish_job(job, status, &log, elapsed(started))?;
+    if stopped {
+        return Err(BridgeError::Stopped);
+    }
     result.map(|_| ()).map_err(BridgeError::from)
 }
 

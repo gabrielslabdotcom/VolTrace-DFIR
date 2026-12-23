@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.4.1 — Stop, and say when a plugin cannot work
+
+### Added
+
+- **Stop** in Activity. It ends Volatility and every process it started, skips the plugins still waiting, and keeps results that are already stored. It also stops the hashing of an image
+- **Not supported**, a new status for a plugin that cannot read this version of Windows. Some plugins only log this and return no rows, which VolTrace showed as **None found**
+- Tests and the UI build run on macOS and Windows for each pull request
+
+- A warning when `netstat` replaces `netscan`. On Windows 11 build 26100, `netscan` returns nothing and `netstat` misses active and closed connections
+
+### Fixed, after checking against a real Windows 11 image
+
+Choose **Read stored output again** to apply these to an existing case.
+
+- Scheduled tasks and DLLs whose names could not be read were left out. On the test image that was 186 of 300 task rows and 61 of 7,038 DLLs
+- Each service was listed about twice, and every running service whose path was written with `%SystemRoot%` was said to have a different path in memory
+- Loader flagged normal Windows apps whose module lists were paged out, Windows resource files, and DLLs whose file name could not be read
+- Counts and handles from `cmdscan` were shown as typed commands
+- Packaged apps in Shimcache were shown as a row of raw fields
+
+### Changed
+
+- Closing the app ends a plugin that is still running
+- Recorded commands put quotes around paths that contain spaces
+
+### Removed
+
+- Support for images on another computer over SSH, including `VOLTRACE_SSH_VOL3` and `VOLTRACE_SSH_VOL2`. No part of the app could start it. Older cases that use it still open, but plugins need a local copy of the image
+
 ## 0.4.0 — Accurate evidence, new interface
 
 Results in cases made with earlier versions can be wrong or incomplete in the ways listed under Fixed. Open the case and choose **Read stored output again**, then run any plugin still marked **Older**.

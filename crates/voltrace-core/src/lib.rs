@@ -9,7 +9,7 @@ mod image;
 mod link;
 mod migrate;
 mod paths;
-mod remote;
+mod capture;
 mod resolve;
 mod rules;
 mod trace;
@@ -38,12 +38,13 @@ pub use export::{
     VerifyResult,
 };
 pub use image::{inspect_raw, RawImage};
+pub use image::ImageError;
 pub use link::{has_exited, ProcessIndex, ProcessLink};
 pub use paths::data_dir;
-pub use rules::Flag;
+pub use rules::{normalize_path, Flag};
 pub use when::normalize as normalize_time;
 pub use migrate::{CASE_FORMAT_CURRENT, USER_VERSION};
-pub use remote::{capture_ssh, powershell, ps_quote, read_pipes, Captured, RemoteFile};
+pub use capture::{read_pipes, Captured};
 pub use resolve::{resolve_evidence, EvidenceRecord};
 pub use trace::{
     app_version, build_and_persist, build_case_brief, build_trace_graph, detect_gaps,

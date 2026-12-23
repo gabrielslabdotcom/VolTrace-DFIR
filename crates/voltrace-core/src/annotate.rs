@@ -55,12 +55,12 @@ pub fn annotate(snap: &mut Snapshot) {
             row.link = Some(found);
         }
     }
-    let unreadable = rules::unreadable_wow64_lists(&snap.ldr_modules);
+    let unreadable = rules::unreadable_module_lists(&snap.ldr_modules);
     for row in &mut snap.ldr_modules {
         row.raw_json = None;
         row.observation_id = Some(evidence::loader_id(&image, row));
-        let wow64 = row.pid.is_some_and(|pid| unreadable.contains(&pid));
-        row.flags = rules::loader_flag(row, wow64).into_iter().collect();
+        let unknown = row.pid.is_some_and(|pid| unreadable.contains(&pid));
+        row.flags = rules::loader_flag(row, unknown).into_iter().collect();
         if let Some((process, found)) = link(row.pid, row.process.as_deref(), None) {
             loader.entry(process).or_default().extend(row.flags.iter().cloned());
             row.link = Some(found);

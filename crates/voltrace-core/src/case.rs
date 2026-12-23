@@ -9,7 +9,6 @@ use crate::coverage::{Coverage, DatasetRun};
 use crate::link::ProcessLink;
 use crate::rules::Flag;
 use crate::image::{inspect_raw, ImageError};
-use crate::remote::{stat_and_hash, RemoteError};
 
 #[derive(Debug, Error)]
 pub enum CaseError {
@@ -22,8 +21,6 @@ pub enum CaseError {
     Sqlite(#[from] rusqlite::Error),
     #[error(transparent)]
     Image(#[from] ImageError),
-    #[error(transparent)]
-    Remote(#[from] RemoteError),
     #[error("{0}")]
     Message(String),
     #[error("{code}: {message}")]
@@ -36,7 +33,6 @@ impl CaseError {
             CaseError::Io { .. } => "io",
             CaseError::Sqlite(_) => "sqlite",
             CaseError::Image(_) => "image",
-            CaseError::Remote(_) => "remote",
             CaseError::Message(_) => "message",
             CaseError::Coded { code, .. } => code,
         }
@@ -509,17 +505,19 @@ impl Case {
     }
 
     pub fn ingest_local(&self, path: &Path) -> Result<ImageRecord, CaseError> {
-        self.ingest_local_replacing(path, false)
+        self.ingest_local_replacing(path, false, &|| false)
     }
 
     /// Choose the memory image. A different image clears the evidence read from
-    /// the previous one, so the caller must confirm with `replace`.
+    /// the previous one, so the caller must confirm with `replace`. Hashing ends
+    /// early, and nothing changes, once `stop` returns true.
     pub fn ingest_local_replacing(
         &self,
         path: &Path,
         replace: bool,
+        stop: &dyn Fn() -> bool,
     ) -> Result<ImageRecord, CaseError> {
-        let image = inspect_raw(path)?;
+        let image = inspect_raw(path, stop)?;
         self.prepare_image_change(&image.sha256, replace)?;
         self.store_image(
             &image.path,
@@ -528,19 +526,6 @@ impl Case {
             image.size,
             &image.sha256,
             None,
-        )
-    }
-
-    pub fn ingest_remote(&self, host: &str, path: &str) -> Result<ImageRecord, CaseError> {
-        let remote = stat_and_hash(host, path)?;
-        self.prepare_image_change(&remote.sha256, false)?;
-        self.store_image(
-            path,
-            "ssh",
-            Some(host),
-            remote.size,
-            &remote.sha256,
-            remote.modified_utc.as_deref(),
         )
     }
 

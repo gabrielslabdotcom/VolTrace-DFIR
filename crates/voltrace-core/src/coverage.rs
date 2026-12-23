@@ -29,7 +29,7 @@ pub struct DatasetRun {
 #[serde(rename_all = "camelCase")]
 pub struct Coverage {
     pub key: String,
-    /// not_run, running, found, empty, failed or interrupted.
+    /// not_run, running, found, empty, failed, interrupted, stopped or unsupported.
     pub status: String,
     pub count: i64,
     /// Rows on screen come from an earlier run than the latest attempt.
@@ -283,13 +283,15 @@ impl Case {
                 Some("succeeded") if count > 0 => "found",
                 Some("succeeded") => "empty",
                 Some("interrupted") => "interrupted",
+                Some("stopped") => "stopped",
+                Some("unsupported") => "unsupported",
                 Some(_) => "failed",
                 None if count > 0 => "found",
                 None => "not_run",
             }
             .into();
             item.earlier_rows =
-                count > 0 && matches!(item.status.as_str(), "failed" | "interrupted" | "running");
+                count > 0 && matches!(item.status.as_str(), "failed" | "interrupted" | "stopped" | "unsupported" | "running");
             item.outdated = match source.and_then(|dataset| dataset.run_id) {
                 Some(run_id) => by_id
                     .get(&run_id)
