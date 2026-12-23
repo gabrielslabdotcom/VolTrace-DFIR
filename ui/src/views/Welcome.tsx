@@ -2,8 +2,11 @@ import { useEffect, useState, type FormEvent } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { api } from "../api";
 import { message } from "../lib/format";
+import { VolatilitySetup } from "../panels/VolatilitySetup";
 
-export function Welcome({ onOpen }: { onOpen: (dir: string) => void }) {
+export function Welcome({ onOpen, needsVolatility, volatility, onChanged }: {
+  onOpen: (dir: string) => void; needsVolatility: boolean; volatility: string | null; onChanged: () => Promise<void>;
+}) {
   const [parent, setParent] = useState("");
   const [name, setName] = useState("");
   const [error, setError] = useState("");
@@ -35,6 +38,12 @@ export function Welcome({ onOpen }: { onOpen: (dir: string) => void }) {
           const picked = await open({ directory: true, multiple: false, defaultPath: parent || undefined });
           return typeof picked === "string" ? picked : null;
         })}>Open existing case</button>
+        {needsVolatility && (
+          <section className="first-setup">
+            <h2>{volatility ? "Volatility 3" : "Set up Volatility 3"}</h2>
+            <VolatilitySetup executable={volatility} onChanged={onChanged} />
+          </section>
+        )}
         {error && <p className="caution" role="alert">{error}</p>}
       </main>
     </div>

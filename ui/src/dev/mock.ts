@@ -4,15 +4,21 @@ import { DATASETS } from "../lib/catalog";
 
 /**
  * A made-up case for working on the UI in a browser: `npm run dev`, then
- * open `/?mock`. Add `&empty` for a new case or `&files=50000` for a large one.
+ * open `/?mock`. Add `&empty` for a new case, `&files=50000` for a large one, or
+ * `&demo` for a finished case, as in the README screenshots.
  */
 export function install() {
   const params = new URLSearchParams(location.search);
   let snap = params.has("empty") ? emptyCase() : fullCase(Number(params.get("files") ?? 400));
   let graph: TraceGraph | null = params.has("empty") ? null : graphOf(snap);
   let trace: CaseStatus["trace"] = { state: graph ? "stale" : "missing", newerRuns: 1, reason: graph ? "Plugins have run since Trace was built." : null };
+  if (params.has("demo")) {
+    snap = { ...snap, coverage: snap.coverage.map(finished) };
+    trace = { state: "current", newerRuns: 0, reason: null };
+  }
   let revision = 1;
   let busyUntil = params.has("busy") ? Infinity : 0;
+  let volatility = params.has("empty") || params.has("welcome") ? null : "/tools/volatility3/vol";
   let lastError: string | null = null;
   let threads: Record<string, unknown>[] = [];
   const job = (kind: string) => {
@@ -31,9 +37,11 @@ export function install() {
       case "launch_case": return params.has("welcome") ? null : snap.dir;
       case "cases_dir": return "/cases";
       case "create_case": return `/cases/${args.name}.voltrace`;
-      case "volatility_path": return params.has("empty") ? null : "/tools/volatility3/vol";
+      case "volatility_path": return volatility;
+      case "set_volatility_path": volatility = args.executable; return null;
+      case "find_volatility": return params.has("found") ? ["/usr/local/bin/vol", "/Users/analyst/.local/bin/vol"] : [];
       case "volatility2_path": case "get_latest_narrative": return null;
-      case "check_volatility": return { version: "Volatility 3 2.28.2", features: [
+      case "check_volatility": return { version: "Volatility 3 2.28.2", tested: params.has("other") ? "Volatility 3 2.28.2" : null, features: [
         { label: "Processes", available: true, note: null },
         { label: "Account hashes and secrets", available: false, note: "Needs pycryptodome" },
         { label: "File system events in the timeline", available: false, note: "Needs yara-python" },
@@ -98,6 +106,24 @@ function coverage(set: Record<string, Partial<Coverage>>): Coverage[] {
     lastRunAt: set[key] ? new Date(Date.now() - 720_000).toISOString() : null, elapsedMs: set[key] ? 8400 : null,
     ...set[key],
   }));
+}
+
+const PLUGINS: Record<string, string> = {
+  processes: "windows.pslist", psxview: "windows.malware.psxview", cmdline: "windows.cmdline", owners: "windows.getsids", network: "windows.netscan",
+  injections: "windows.malware.malfind", ldrmodules: "windows.malware.ldrmodules", services: "windows.svcscan", tasks: "windows.registry.scheduled_tasks",
+  runkeys: "windows.registry.printkey", userassist: "windows.registry.userassist", shimcache: "windows.shimcachemem", amcache: "windows.registry.amcache",
+  consoles: "windows.consoles", filescan: "windows.filescan", masquerade: "windows.malware.pebmasquerade", ghosting: "windows.malware.processghosting",
+  hollowing: "windows.malware.hollowprocesses", threads: "windows.malware.suspicious_threads", etwpatch: "windows.etwpatch",
+  svcdiff: "windows.malware.svcdiff", drivermodule: "windows.malware.drivermodule",
+};
+
+/** The same rows, as if every plugin that ran had finished. */
+function finished(item: Coverage, at: number): Coverage {
+  if (item.key === "modules" || !PLUGINS[item.key]) return { ...item, status: "not_run", plugin: null, lastRunAt: null, elapsedMs: null };
+  return {
+    ...item, status: item.count ? "found" : "empty", earlierRows: false, outdated: false, plugin: PLUGINS[item.key], toolVersion: "Volatility 3 2.28.2",
+    lastRunAt: new Date(Date.now() - 720_000).toISOString(), elapsedMs: 3200 + ((at * 2717) % 9000),
+  };
 }
 
 function emptyCase(): Snapshot {

@@ -304,6 +304,12 @@ fieldset + fieldset { border-top: 1px solid var(--line); padding-top: 14px; }
 .welcome { height: 100%; display: grid; place-items: center; }
 .welcome main { width: min(440px, 90vw); overflow: visible; display: grid; gap: 14px; justify-items: start; }
 .welcome h1 { font-size: 26px; font-weight: 650; }
+.first-setup { width: 100%; border-top: 1px solid var(--line); padding-top: 16px; margin-top: 6px; }
+.first-setup, .found, .steps { display: grid; gap: 10px; justify-items: start; grid-template-columns: minmax(0, 1fr); }
+.found, .steps { width: 100%; } .found .setting { gap: 10px; } .found button { flex: none; }
+.steps ol { display: grid; gap: 6px; padding-left: 18px; list-style-position: outside; }
+.command { position: relative; margin-top: 4px; padding: 8px 32px 8px 8px; background: var(--raised); border: 1px solid var(--line); border-radius: 4px; user-select: text; overflow-wrap: anywhere; }
+.command code { font: 12px var(--mono); } .command .copy { opacity: 1; right: 4px; top: 6px; }
 .welcome form { display: flex; gap: 8px; align-items: end; width: 100%; } .welcome form label { flex: 1; }
 .welcome .hint { overflow-wrap: anywhere; margin-top: -8px; }
 

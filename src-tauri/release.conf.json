@@ -1,0 +1,9 @@
+{
+  "bundle": {
+    "resources": {
+      "../LICENSE": "licenses/LICENSE-MIT.txt",
+      "../LICENSE-VSL.txt": "licenses/LICENSE-VSL.txt",
+      "../target/THIRD-PARTY-LICENSES.txt": "licenses/THIRD-PARTY-LICENSES.txt"
+    }
+  }
+}

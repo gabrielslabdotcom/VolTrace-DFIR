@@ -4,7 +4,7 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use voltrace_core::{
-    address, data_dir, has_exited, read_pipes, AnalysisRun, Case, CaseError, CaseLock, ImageError, ProcessRow,
+    address, data_dir, symbol_dirs, has_exited, read_pipes, AnalysisRun, Case, CaseError, CaseLock, ImageError, ProcessRow,
     SourceArtifact,
 };
 use thiserror::Error;
@@ -1220,11 +1220,16 @@ pub fn configured_volatility2() -> Option<String> {
     saved_volatility2().or_else(|| trimmed_path(std::env::var("VOLTRACE_VOL2").ok()))
 }
 
+/// The version whose output was compared with real images. Others usually work.
+const TESTED: &str = "Volatility 3 2.28.2";
+
 /// What this copy of Volatility 3 can do, for Settings.
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VolatilityCheck {
     pub version: String,
+    /// Set when VolTrace was tested with a different version.
+    pub tested: Option<&'static str>,
     pub features: Vec<Feature>,
 }
 
@@ -1261,7 +1266,7 @@ const FEATURES: &[(&str, &[&[&str]])] = &[
 /// Ask the chosen Volatility 3 which plugins it can load.
 pub fn check_volatility() -> Result<VolatilityCheck, BridgeError> {
     let executable = resolve_local_vol3(saved_volatility(), std::env::var("VOLTRACE_VOL3").ok());
-    let output = Command::new(&executable)
+    let output = stop::quiet(&mut Command::new(&executable))
         .arg("-h")
         // Argparse wraps long lines at the width of the terminal.
         .env("COLUMNS", "200")
@@ -1274,7 +1279,8 @@ pub fn check_volatility() -> Result<VolatilityCheck, BridgeError> {
     if !version.starts_with("Volatility 3") {
         return Err(BridgeError::Message(format!("{version} is chosen here. Choose a Volatility 3 executable.")));
     }
-    Ok(VolatilityCheck { version, features: features(&text) })
+    let tested = (version != TESTED).then_some(TESTED);
+    Ok(VolatilityCheck { version, tested, features: features(&text) })
 }
 
 fn features(help: &str) -> Vec<Feature> {
@@ -1361,6 +1367,8 @@ impl Engine {
     /// Everything after the executable.
     fn vol3_args(&self, plugin: &str, extra: &[&str]) -> Vec<String> {
         let cache = data_dir();
+        // Volatility separates folders with a semicolon on every system.
+        let symbols: Vec<String> = symbol_dirs().iter().map(|dir| dir.display().to_string()).collect();
         let mut args = vec!["-f".into(), self.dump.clone(), "-r".into()];
         match &self.body {
             Some(folder) => args.extend(["none".into(), "-o".into(), folder.display().to_string()]),
@@ -1370,7 +1378,7 @@ impl Engine {
             "--cache-path".into(),
             cache.display().to_string(),
             "-s".into(),
-            cache.join("symbols").display().to_string(),
+            symbols.join(";"),
             plugin.into(),
         ]);
         args.extend(extra.iter().map(|part| (*part).to_string()));
@@ -1423,7 +1431,7 @@ impl Engine {
 
 fn run_process(case_dir: &Path, mut command: Command, on_log: impl FnMut(&str)) -> Result<PluginRun, String> {
     // Without this, Windows Python writes the ANSI code page and drops characters.
-    command
+    stop::quiet(&mut command)
         .env("PYTHONIOENCODING", "utf-8")
         .env("PYTHONUTF8", "1")
         .stdin(Stdio::null())

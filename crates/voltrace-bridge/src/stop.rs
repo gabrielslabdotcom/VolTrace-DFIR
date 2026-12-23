@@ -75,6 +75,18 @@ pub fn stopped(case_dir: &Path) -> bool {
     jobs().get(case_dir).is_some_and(|entry| entry.stopped)
 }
 
+/// Start a console program without a console window. The app has none of its
+/// own, so Windows would open one for each plugin.
+pub fn quiet(command: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 /// Put the program in its own group, so its children can be ended with it.
 /// Command-line runs stay in the terminal's group, where Ctrl+C reaches them.
 pub fn isolate(case_dir: &Path, command: &mut Command) {
@@ -131,5 +143,5 @@ fn end(child: &mut Child, force: bool) {
 #[cfg(windows)]
 fn end(child: &mut Child, _force: bool) {
     // Windows has no polite way to end a console program, so both end it now.
-    let _ = Command::new("taskkill").args(["/T", "/F", "/PID", &child.id().to_string()]).output();
+    let _ = quiet(&mut Command::new("taskkill")).args(["/T", "/F", "/PID", &child.id().to_string()]).output();
 }

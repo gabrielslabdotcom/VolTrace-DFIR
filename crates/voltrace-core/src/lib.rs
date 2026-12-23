@@ -41,7 +41,7 @@ pub use export::{
 pub use image::{inspect_raw, RawImage};
 pub use image::ImageError;
 pub use link::{has_exited, ProcessIndex, ProcessLink};
-pub use paths::data_dir;
+pub use paths::{adopt_shared_settings, data_dir, earlier_volatility, symbol_dirs};
 pub use rules::{normalize_path, Flag};
 pub use view::{Hits, MemoryHit, MemoryHits, ViewCell, ViewExport, ViewRow};
 pub use when::{from_epoch, normalize as normalize_time};
