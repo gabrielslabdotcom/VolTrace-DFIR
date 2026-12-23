@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use voltrace_bridge::{ingest_local, reprocess, run_job, run_job_with_pid, JobKind};
+use voltrace_bridge::{check_volatility, ingest_local, reprocess, run_job, run_job_with_pid, JobKind};
 use voltrace_core::{
     app_version, build_and_persist, export_trace_bundle, generate_narrative, load_case_brief,
     load_trace_graph, verify_export_bundle, Case, GenerateNarrativeRequest,
@@ -15,6 +15,12 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let result = match command.as_str() {
+        "check" => check_volatility().map_err(|error| error.to_string()).map(|check| {
+            println!("{}", check.version);
+            for feature in &check.features {
+                println!("{}: {}", feature.label, feature.note.as_deref().unwrap_or("available"));
+            }
+        }),
         "create" => {
             let dir = expect_arg(&mut args, "case directory");
             Case::create(Path::new(&dir))
@@ -77,7 +83,7 @@ fn main() -> ExitCode {
             cmd_narrative(Path::new(&dir), use_cloud)
         }
         _ => Err(
-            "usage: voltrace-cli <create|ingest-local [--replace]|pslist|netscan|malfind|extended|cmdline|modules|dlls|persistence|consoles|fill|clipboard|sam|lsa|cached|suggest|connscan|filescan|timeliner|wndscan|shellbags|ldrmodules|tampering|threads|logging|hidden|amcache|owners|vadinfo|reprocess|status|summary|trace|brief|export-report|verify|narrative [--cloud]|--version> ..."
+            "usage: voltrace-cli <check|create|ingest-local [--replace]|pslist|netscan|malfind|extended|cmdline|modules|dlls|persistence|consoles|fill|clipboard|sam|lsa|cached|suggest|connscan|filescan|timeliner|wndscan|shellbags|ldrmodules|tampering|threads|logging|hidden|amcache|owners|vadinfo|reprocess|status|summary|trace|brief|export-report|verify|narrative [--cloud]|--version> ..."
                 .into(),
         ),
     };

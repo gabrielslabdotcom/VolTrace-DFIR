@@ -7,5 +7,6 @@ description = "Volatility bridge for VolTrace"
 
 [dependencies]
 voltrace-core = { path = "../voltrace-core" }
+serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

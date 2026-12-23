@@ -84,7 +84,7 @@ export const DATASETS: Record<string, { label: string; job: string }> = {
   owners: { label: "Process owners", job: "owners" },
 };
 
-export type JobChoice = { id: string; label: string; about: string; vol2?: boolean; /** Not chosen for you, because it takes several minutes. */ slow?: boolean };
+export type JobChoice = { id: string; label: string; about: string; vol2?: boolean; /** Not chosen for you, because it takes several minutes. */ slow?: boolean; /** Not chosen for you, because the results are credentials. */ secret?: boolean };
 
 export const JOBS: JobChoice[] = [
   { id: "processes", label: "Processes", about: "Process list, hidden process scan and command lines" },
@@ -101,15 +101,15 @@ export const JOBS: JobChoice[] = [
   { id: "tampering", label: "Process tampering", about: "Replaced, deleted and disguised programs", slow: true },
   { id: "threads", label: "Suspicious threads", about: "Threads that started in unexpected memory", slow: true },
   { id: "logging", label: "Tampered logging", about: "Event logging functions changed in memory", slow: true },
+  { id: "filescan", label: "Files", about: "File objects in memory" },
+  { id: "timeliner", label: "Timeliner", about: "Threads, unloaded drivers, links and file system events", slow: true },
+  { id: "wndscan", label: "Windows", about: "Window titles" },
+  { id: "sam", label: "SAM hashes", about: "Local account hashes", secret: true },
+  { id: "lsa", label: "LSA secrets", about: "Stored service secrets", secret: true },
+  { id: "cached", label: "Cached domain hashes", about: "Cached domain logons", secret: true },
   { id: "connscan", label: "Connections (Windows XP)", about: "Replaces the stored connections", vol2: true },
-  { id: "filescan", label: "Files", about: "File objects in memory", vol2: true },
-  { id: "timeliner", label: "Timeliner", about: "Extra timeline events", vol2: true },
   { id: "shellbags", label: "Shellbags", about: "Folders opened in Explorer", vol2: true },
   { id: "clipboard", label: "Clipboard", about: "Copied text", vol2: true },
-  { id: "wndscan", label: "Windows", about: "Window titles", vol2: true },
-  { id: "sam", label: "SAM hashes", about: "Local account hashes", vol2: true },
-  { id: "lsa", label: "LSA secrets", about: "Stored service secrets", vol2: true },
-  { id: "cached", label: "Cached domain hashes", about: "Cached domain logons", vol2: true },
 ];
 
 export const VOL2_PROFILES = ["WinXPSP2x86", "WinXPSP3x86", "Win7SP1x86", "Win7SP1x64", "Win10x64_14393"];

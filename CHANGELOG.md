@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.6.0 — Volatility 3 first
+
+### Added
+
+- Files, SAM hashes, LSA secrets, cached domain hashes and extra timeline events from Volatility 3. Until now they needed Volatility 2, which has no profile for current Windows versions
+- A feature check in **Settings**, and `voltrace-cli check`: which features the chosen Volatility 3 has, and what is missing, such as `pycryptodome` for account hashes
+- What each Timeliner date means, such as **thread started** or **driver unloaded**
+
+### Changed
+
+- Volatility 2 runs for these only when Volatility 3 does not have the plugin or cannot read this version of Windows. Finding nothing is a result, and does not start Volatility 2
+- Account hashes and secrets are not selected for you, because they store credentials in the case
+- Timeliner collects only events that VolTrace does not read elsewhere, so the timeline has no duplicates
+
+### Never reported as "None"
+
+- Account hashes, when the registry data they need is not in the image
+- Window titles, when Volatility 3 returns none at all. Every running desktop has windows
+
+### Volatility 2.28 problem that VolTrace works around
+
+- The normal output of `timeliner` gives every row the dates of the last item. VolTrace reads its body file, which has the right dates
+
 ## 0.5.0 — Signs of tampering
 
 ### Added

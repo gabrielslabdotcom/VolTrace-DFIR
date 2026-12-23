@@ -6,12 +6,11 @@ VolTrace DFIR is a Windows memory triage app. It keeps a case, hashes a raw memo
 
 See [CHANGELOG.md](CHANGELOG.md) for release history.
 
-## What's new in 0.5.0
+## What's new in 0.6.0
 
-- **Tampering**, a new view for replaced, deleted and disguised programs, suspicious threads, changed event logging, and hidden services and drivers
-- **Amcache** in Program history, with the SHA-1 of each program. The hash also shows on processes and autostart entries at the same path
-- **Runs as** shows the account of each process
-- **Partial** in the sidebar when only some of a view's checks have run
+- **Files, account hashes and secrets, and extra timeline events** now come from Volatility 3, so they work on current Windows versions. Volatility 2 is a fallback
+- **Settings** shows which features the chosen Volatility 3 has, and what is missing
+- Hashes that are not in the image, and window titles that Volatility 3 cannot read, are no longer reported as **None**
 
 See the [changelog](CHANGELOG.md) for earlier versions and what they got wrong.
 
@@ -19,7 +18,7 @@ Opening an older case migrates it to schema v5 and backs up `case.db` first. Ear
 
 ## Prerequisites
 
-Before the first case: the app is installed, Volatility 3 is chosen, a raw dump is on this computer, and the network is available for the first symbol download. If you need clipboard, accounts, shellbags, console history from Volatility 2, or the other Volatility 2 scans, also choose Volatility 2.6 and a profile.
+Before the first case: the app is installed, Volatility 3 is chosen, a raw dump is on this computer, and the network is available for the first symbol download. If you need clipboard, shellbags, console history from Volatility 2, or the other Volatility 2 scans, also choose Volatility 2.6 and a profile.
 
 ### Required
 
@@ -28,7 +27,7 @@ These are the minimum to run process triage on a local raw dump.
 | What | You need |
 |------|----------|
 | Host | Windows 10 or 11 (x64), or macOS. On Windows, Microsoft Edge WebView2. Current Windows 10 and 11 already include it. |
-| VolTrace DFIR | The installer you were given. On Windows that is `VolTrace DFIR_0.5.0_x64-setup.exe`. On Mac it is `VolTrace DFIR.app`, or the DMG that contains it. |
+| VolTrace DFIR | The installer you were given. On Windows that is `VolTrace DFIR_0.6.0_x64-setup.exe`. On Mac it is `VolTrace DFIR.app`, or the DMG that contains it. |
 | Volatility 3 | A separate install. VolTrace DFIR does not include Volatility, Python, Rust, or Node. On Windows select `vol.exe`. On Mac select the `vol` executable. Select the Volatility 3 executable. The Volatility 2 `volatility.exe` has its own setting. |
 | Memory image | A Windows raw physical memory dump on the same computer as the app. The dump is hashed in place and stays where it is. VolTrace DFIR does not convert E01, AFF4, or hibernation files. |
 | Machine folder | A writable folder for the saved Volatility path and the symbol cache: `C:\ProgramData\VolTrace` on Windows, or `/Library/Application Support/VolTrace` on Mac. Creating the Mac folder can require an administrator the first time. |
@@ -40,8 +39,8 @@ These are needed only for specific plugins or features.
 
 | What | You need |
 |------|----------|
-| Volatility 2.6 | A separate executable, chosen under **Volatility 2** in Settings and saved as `volatility2.txt` beside the Volatility 3 path. Clipboard text, SAM hashes, LSA secrets, cached domain hashes, and Shellbags need it. So do **connscan**, **filescan**, **timeliner**, and **wndscan**. Console text uses Volatility 2 `consoles` when a profile is saved, and Volatility 3 otherwise. Connections use connscan when the case profile starts with `WinXP` or `Win2003`. If Volatility 3 cannot return a process list, the app can fall back to Volatility 2 `pslist` when this executable and a profile are set. |
-| Volatility 2 profile | One profile for the case. The list in the app is `WinXPSP2x86`, `WinXPSP3x86`, `Win7SP1x86`, `Win7SP1x64`, and `Win10x64_14393`. You can type any other profile name from that Volatility 2 install. **Suggest a profile** runs `imageinfo`. You still choose the profile. If the image is a Windows build newer than 14393, clipboard, SAM hashes, LSA secrets, cached domain hashes, and Shellbags stay off because Volatility 2.6 has no profile for that build. Console text still runs through Volatility 3. |
+| Volatility 2.6 | A separate executable, chosen under **Volatility 2** in Settings and saved as `volatility2.txt` beside the Volatility 3 path. Clipboard text, Shellbags, and **connscan** need it. For files, window titles, SAM hashes, LSA secrets, cached domain hashes, and Timeliner it is a fallback, used only when Volatility 3 does not have the plugin or cannot read this version of Windows. Console text uses Volatility 2 `consoles` when a profile is saved, and Volatility 3 otherwise. Connections use connscan when the case profile starts with `WinXP` or `Win2003`. If Volatility 3 cannot return a process list, the app can fall back to Volatility 2 `pslist` when this executable and a profile are set. |
+| Volatility 2 profile | One profile for the case. The list in the app is `WinXPSP2x86`, `WinXPSP3x86`, `Win7SP1x86`, `Win7SP1x64`, and `Win10x64_14393`. You can type any other profile name from that Volatility 2 install. **Suggest a profile** runs `imageinfo`. You still choose the profile. If the image is a Windows build newer than 14393, clipboard and Shellbags stay off because Volatility 2.6 has no profile for that build. Console text still runs through Volatility 3. |
 | AI narrator | A local OpenAI-compatible endpoint (default `http://127.0.0.1:11434/v1`, model `llama3.2`), such as Ollama or LM Studio. Without it, report generation falls back to deterministic-only content. An endpoint on another computer requires a redaction preview and explicit confirmation. |
 
 ### Volatility 3 install (your responsibility)
@@ -71,7 +70,7 @@ The Volatility 3 choice is saved for the whole machine:
 - Windows: `C:\ProgramData\VolTrace\volatility.txt`
 - Mac: `/Library/Application Support/VolTrace/volatility.txt`
 
-The app can run only the plugins that this Volatility install actually has.
+The app can run only the plugins that this Volatility install actually has. **Settings** lists the features that are missing, and the library that would add them. VolTrace DFIR does not install anything itself.
 
 VolTrace DFIR tells Volatility to keep its cache in the machine folder: `C:\ProgramData\VolTrace` on Windows and `/Library/Application Support/VolTrace` on Mac. Downloaded symbols go in the `symbols` folder under that path. A symbol package you already have can sit there as `windows.zip`. Network access and the first download are covered under Prerequisites.
 
@@ -155,14 +154,15 @@ Windows reuses PIDs, so a PID alone does not identify a process. VolTrace also c
 | Process tampering | Vol 3 | `pebmasquerade`, `processghosting`, and `hollowprocesses`. Slow |
 | Suspicious threads | Vol 3 | `suspicious_threads`. Slow |
 | Tampered logging | Vol 3 | `etwpatch`. Slow |
+| Files | Vol 3, then Vol 2 | `filescan` names and offsets. It does not dump files |
+| Windows | Vol 3, then Vol 2 | Window titles. Volatility 3 2.28 could not read them on the Windows 10 and 11 images tested, and VolTrace says so |
+| Timeliner | Vol 3, then Vol 2 | When threads started and ended, drivers were unloaded, and symbolic links were created. File system (MFT) events too if `yara-python` is installed. Slow |
+| SAM hashes, LSA secrets, Cached domain hashes | Vol 3, then Vol 2 | `hashdump`, `lsadump`, and `cachedump`. Volatility 3 needs `pycryptodome` for these |
 | Connections (Windows XP) | Vol 2 | `connscan`. Replaces the stored connections |
-| Files | Vol 2 | `filescan` names and offsets. It does not dump files |
-| Timeliner | Vol 2 | Extra timeline events |
 | Shellbags | Vol 2 | Folders opened in Explorer |
-| Clipboard, Windows | Vol 2 | Copied text, and window titles |
-| SAM hashes, LSA secrets, Cached domain hashes | Vol 2 | `hashdump`, `lsadump`, and `cachedump` |
+| Clipboard | Vol 2 | Copied text |
 
-Slow choices take several minutes each, so they are not selected for you.
+Slow choices take several minutes each, so they are not selected for you. Neither are account hashes and secrets, because they store credentials in the case and in its export.
 
 To load memory ranges for one process, select it and open **Memory ranges** in the details pane.
 
@@ -289,6 +289,7 @@ cargo run -p voltrace-cli -- <command> …
 
 | Command | Arguments | Purpose |
 |---------|-----------|---------|
+| `check` | | Show what the chosen Volatility 3 can do |
 | `create` | `<case-dir>` | Create a case at that path |
 | `ingest-local` | `<case-dir> <dump-path> [--replace]` | Hash a local raw dump into the case. `--replace` allows a different image and clears the old rows |
 | `pslist` | `<case-dir>` | Read processes |
@@ -302,14 +303,14 @@ cargo run -p voltrace-cli -- <command> …
 | `consoles` | `<case-dir>` | Console text |
 | `fill` | `<case-dir>` | Modules + DLLs |
 | `clipboard` | `<case-dir>` | Clipboard (Vol 2) |
-| `sam` / `hashdump` | `<case-dir>` | SAM hashes (Vol 2) |
-| `lsa` / `lsadump` | `<case-dir>` | LSA secrets (Vol 2) |
-| `cached` / `cachedump` | `<case-dir>` | Cached domain hashes (Vol 2) |
+| `sam` / `hashdump` | `<case-dir>` | SAM hashes |
+| `lsa` / `lsadump` | `<case-dir>` | LSA secrets |
+| `cached` / `cachedump` | `<case-dir>` | Cached domain hashes |
 | `suggest` | `<case-dir>` | Suggest Volatility 2 profile |
 | `connscan` | `<case-dir>` | Volatility 2 connscan |
-| `filescan` | `<case-dir>` | Volatility 2 filescan |
-| `timeliner` | `<case-dir>` | Volatility 2 timeliner |
-| `wndscan` | `<case-dir>` | Volatility 2 wndscan |
+| `filescan` | `<case-dir>` | File names and offsets |
+| `timeliner` | `<case-dir>` | Extra timeline events |
+| `wndscan` | `<case-dir>` | Window titles |
 | `shellbags` | `<case-dir>` | Volatility 2 shellbags |
 | `ldrmodules` / `loader` | `<case-dir>` | Loader anomalies |
 | `tampering` | `<case-dir>` | Replaced, deleted and disguised programs |

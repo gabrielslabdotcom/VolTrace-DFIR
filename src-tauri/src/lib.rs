@@ -4,7 +4,7 @@ use std::sync::{LazyLock, Mutex};
 
 use voltrace_bridge::{
     ingest_local, reprocess, run_job, run_job_with_pid, run_selected, save_volatility, save_volatility2,
-    configured_volatility, configured_volatility2, stop, stop_all, BridgeError, JobKind, Stoppable,
+    configured_volatility, configured_volatility2, stop, stop_all, BridgeError, JobKind, Stoppable, VolatilityCheck,
 };
 use voltrace_core::{
     app_version, build_and_persist, expand_thread_from_seed, export_case_bundle, generate_narrative,
@@ -267,6 +267,11 @@ fn set_volatility_path(executable: String) -> Result<(), String> {
 }
 
 #[tauri::command(async)]
+fn check_volatility() -> Result<VolatilityCheck, String> {
+    voltrace_bridge::check_volatility().map_err(|error| error.to_string())
+}
+
+#[tauri::command(async)]
 fn get_app_version() -> String {
     app_version().to_string()
 }
@@ -476,6 +481,7 @@ pub fn run() {
             volatility2_path,
             set_volatility2_path,
             set_vol2_profile,
+            check_volatility,
             get_app_version,
             build_trace_graph,
             get_trace_graph,

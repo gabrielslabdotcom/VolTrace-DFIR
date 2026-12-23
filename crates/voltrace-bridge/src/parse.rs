@@ -927,6 +927,9 @@ pub fn parse_windows(stdout: &str, source: &str) -> Result<Vec<WindowRow>, Parse
 }
 
 pub fn parse_timeliner(stdout: &str, source: &str) -> Result<Vec<TimelineRow>, ParseError> {
+    if stdout.starts_with('|') {
+        return Ok(body_file(stdout, source));
+    }
     if let Some(rows) = json_rows(stdout)? {
         let parsed: Vec<_> = rows
             .iter()
@@ -953,6 +956,46 @@ pub fn parse_timeliner(stdout: &str, source: &str) -> Result<Vec<TimelineRow>, P
         return recognized(rows.len(), parsed);
     }
     Ok(timeline_text(stdout, source))
+}
+
+/// A body file from Volatility 3:
+/// `|<plugin> - <item>|0|0|0|0|0|<accessed>|<modified>|<changed>|<created>`.
+/// One event for each date, because each one means something else.
+fn body_file(text: &str, source: &str) -> Vec<TimelineRow> {
+    let mut seen = HashSet::new();
+    let mut rows = Vec::new();
+    // Volatility writes earlier plugins again after each one.
+    for line in text.lines().filter(|line| seen.insert(*line)) {
+        let mut fields = line.trim_start_matches('|').rsplitn(10, '|');
+        let dates: Vec<Option<String>> =
+            fields.by_ref().take(4).map(|field| field.parse().ok().and_then(voltrace_core::from_epoch)).collect();
+        let Some((plugin, item)) = fields.last().and_then(|name| name.split_once(" - ")) else { continue };
+        let meanings = match plugin {
+            "ThrdScan" => ["thread started", "changed", "thread exited", "accessed"],
+            "UnloadedModules" => ["created", "driver unloaded", "modified", "accessed"],
+            "SymlinkScan" => ["link created", "changed", "modified", "accessed"],
+            "MFTScan" => ["file created", "file record changed", "file modified", "file accessed"],
+            _ => ["created", "changed", "modified", "accessed"],
+        };
+        let item = item.split(" (Offset ").next().unwrap_or(item);
+        let pid = (plugin == "ThrdScan")
+            .then(|| item.rsplit_once(" in Pid ").and_then(|(_, pid)| pid.trim().parse().ok()))
+            .flatten();
+        for (at, meaning) in dates.into_iter().zip(meanings) {
+            if let Some(at) = at {
+                rows.push(TimelineRow {
+                    at,
+                    kind: "timeliner".into(),
+                    summary: item.to_string(),
+                    pid,
+                    source: Some(source.to_string()),
+                    meaning: Some(meaning.into()),
+                    ..TimelineRow::default()
+                });
+            }
+        }
+    }
+    rows
 }
 
 pub fn parse_hashdump(stdout: &str, source: &str) -> Result<Vec<AccountRow>, ParseError> {
@@ -1327,9 +1370,26 @@ pub fn unsupported(stderr: &str) -> Option<String> {
     })
 }
 
+/// The data was in Windows, but not in this image. Some plugins only log it.
+pub fn memory_unreadable(stderr: &str) -> bool {
+    [
+        "unable to read a requested page",
+        "Hbootkey is not valid",
+        "Unable to find bootkey",
+        "Unable to find lsa key",
+        "Unable to find secrets key",
+        "Unable to find nlkma key",
+        "Unable to find cache key",
+        "Unable to locate SYSTEM hive",
+        "Unable to locate SECURITY hive",
+    ]
+    .iter()
+    .any(|text| stderr.contains(text))
+}
+
 /// True when the log says that the plugin could not do its work.
 pub fn gave_up(stderr: &str) -> bool {
-    unsupported(stderr).is_some() || stderr.to_ascii_lowercase().contains("unable to locate symbols for")
+    unsupported(stderr).is_some() || memory_unreadable(stderr) || stderr.to_ascii_lowercase().contains("unable to locate symbols for")
 }
 
 /// True for valid JSON output without any rows.
@@ -2185,6 +2245,30 @@ HomeGroupUser$:1002:aad3b435b51404eeaad3b435b51404ee:91c34c06b7988e216c3bfeb9530
         assert_eq!((owners[1].name.as_deref(), owners[1].sid.as_str()), (None, "S-1-5-21-7-7-7-1001"));
         assert_eq!(full_sha1(&"a".repeat(38)), Some(format!("00{}", "a".repeat(38))));
         assert_eq!(full_sha1("not a hash"), None);
+    }
+
+    #[test]
+    fn body_file_dates_stay_with_their_item() {
+        let raw = "|ThrdScan - Thread: Tid 100 in Pid 96 (Offset 24632)|0|0|0|0|0|0|1741376200|0|1741376102\n|UnloadedModules - Unloaded Module: a.sys|0|0|0|0|0|0|0|1741376300|0\n|ThrdScan - Thread: Tid 100 in Pid 96 (Offset 24632)|0|0|0|0|0|0|1741376200|0|1741376102\n|ThrdScan - Thread: Tid 7 in Pid 96 (Offset 9)|0|0|0|0|0|0|-11647988125|0|1741376103\n";
+        let rows = parse_timeliner(raw, "volatility3").unwrap();
+        let seen: Vec<_> = rows.iter().map(|row| (row.at.as_str(), row.meaning.as_deref().unwrap(), row.pid)).collect();
+        assert_eq!(seen, [
+            ("2025-03-07T19:35:02.000000Z", "thread started", Some(96)),
+            ("2025-03-07T19:36:40.000000Z", "thread exited", Some(96)),
+            ("2025-03-07T19:38:20.000000Z", "driver unloaded", None),
+            ("2025-03-07T19:35:03.000000Z", "thread started", Some(96)),
+        ]);
+        assert_eq!(rows[0].summary, "Thread: Tid 100 in Pid 96");
+    }
+
+    #[test]
+    fn volatility_3_accounts_are_read() {
+        let row = &parse_hashdump(r#"[{"User":"a","rid":500,"lmhash":"00","nthash":"11"}]"#, "volatility3").unwrap()[0];
+        assert_eq!((row.name.as_deref(), row.detail.as_deref(), row.value.as_deref()), (Some("a"), Some("500"), Some("00 / 11")));
+        let row = &parse_lsadump(r#"[{"Key":"NL$KM","Secret":"41 00","Hex":"41 00"}]"#, "volatility3").unwrap()[0];
+        assert_eq!((row.name.as_deref(), row.value.as_deref()), (Some("NL$KM"), Some("41 00")));
+        let row = &parse_cachedump(r#"[{"Username":"u","Domain":"D","Domain name":"d.local","Hash":"aa bb"}]"#, "volatility3").unwrap()[0];
+        assert_eq!((row.name.as_deref(), row.detail.as_deref(), row.value.as_deref()), (Some("u"), Some("D"), Some("aa bb")));
     }
 
     #[test]

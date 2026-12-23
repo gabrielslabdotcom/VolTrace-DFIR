@@ -10,6 +10,11 @@ pub fn normalize(raw: &str) -> Option<String> {
     parse(raw).map(format_utc)
 }
 
+/// Seconds since 1970, as body files use. Zero and earlier mean no time.
+pub fn from_epoch(seconds: i64) -> Option<String> {
+    DateTime::from_timestamp(seconds, 0).filter(|value| value.year() >= 1980).map(format_utc)
+}
+
 pub fn parse(raw: &str) -> Option<DateTime<Utc>> {
     let text = raw.trim();
     if text.len() < 10 || !text.is_char_boundary(10) {

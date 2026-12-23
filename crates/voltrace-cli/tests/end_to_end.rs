@@ -574,3 +574,82 @@ fn a_version_4_case_is_backed_up_and_upgraded() {
     let backup = fs::read_dir(lab.path("case")).unwrap().flatten().any(|file| file.file_name().to_string_lossy().starts_with("case.db.bak-v4-"));
     assert!(backup);
 }
+
+#[test]
+fn volatility_2_is_only_a_fallback() {
+    let lab = Lab::new();
+    lab.ok(&["pslist", "case"]);
+    lab.plugin("windows.filescan", r#"[{"Offset":4096,"Name":"\\Windows\\new.dll"}]"#);
+    lab.plugin("filescan", r#"[{"Offset(P)":8192,"Name":"\\Device\\old.dll"}]"#);
+    lab.ok(&["filescan", "case"]);
+    // Volatility 2 is ready to use from here on.
+    fs::create_dir_all(lab.path("home")).unwrap();
+    fs::write(lab.path("home/volatility2.txt"), lab.path(VOL).display().to_string()).unwrap();
+    lab.case().set_meta("vol2_profile", "Win7SP1x64").unwrap();
+    lab.ok(&["filescan", "case"]);
+    let files = lab.snapshot().files;
+    assert_eq!((files.len(), files[0].source.as_deref()), (1, Some("volatility3")));
+
+    // Finding nothing is a result, not a reason to ask Volatility 2.
+    lab.plugin("windows.filescan", "[]");
+    lab.ok(&["filescan", "case"]);
+    assert_eq!(status_of(&lab.snapshot(), "filescan").status, "empty");
+
+    // Not supporting this Windows is.
+    fs::write(lab.path("fake/windows.filescan.fail"), "NotImplementedError: This version of Windows is not supported!").unwrap();
+    lab.ok(&["filescan", "case"]);
+    let snap = lab.snapshot();
+    assert_eq!((snap.files.len(), snap.files[0].source.as_deref()), (1, Some("volatility2")));
+    assert_eq!(status_of(&snap, "filescan").plugin.as_deref(), Some("filescan"));
+    lab.ok(&["reprocess", "case"]);
+    let snap = lab.snapshot();
+    assert_eq!(snap.files[0].source.as_deref(), Some("volatility2"));
+    assert_eq!(status_of(&snap, "filescan").plugin.as_deref(), Some("filescan"));
+
+    // Any other failure keeps the rows and is not hidden by a fallback.
+    fs::write(lab.path("fake/windows.filescan.fail"), "PagedInvalidAddressException").unwrap();
+    lab.fails(&["filescan", "case"]);
+    assert_eq!(status_of(&lab.snapshot(), "filescan").status, "failed");
+}
+
+#[test]
+fn timeliner_uses_the_dates_of_the_body_file() {
+    let lab = Lab::new();
+    lab.ok(&["pslist", "case"]);
+    let body = "|ThrdScan - Thread: Tid 5 in Pid 900 (Offset 1)|0|0|0|0|0|0|0|0|1709283700\n|UnloadedModules - Unloaded Module: x.sys|0|0|0|0|0|0|0|1709283800|0\n";
+    fs::write(lab.path("fake/timeliner.Timeliner.body"), body).unwrap();
+    lab.ok(&["timeliner", "case"]);
+    let check = |snap: &Snapshot| {
+        let rows: Vec<_> = snap.timeline.iter().filter(|row| row.kind == "timeliner").collect();
+        assert_eq!(rows.len(), 2);
+        let thread = rows.iter().find(|row| row.pid == Some(900)).unwrap();
+        assert_eq!((thread.sort_at.as_deref(), thread.meaning.as_deref()), (Some("2024-03-01T09:01:40.000000Z"), Some("thread started")));
+        assert!(thread.process_id.is_some());
+    };
+    check(&lab.snapshot());
+    lab.ok(&["reprocess", "case"]);
+    check(&lab.snapshot());
+    // Nothing at all means that it could not read the image.
+    fs::write(lab.path("fake/timeliner.Timeliner.body"), "").unwrap();
+    lab.fails(&["timeliner", "case"]);
+    let status = status_of(&lab.snapshot(), "timeliner").clone();
+    assert_eq!((status.status.as_str(), status.earlier_rows), ("unsupported", true));
+}
+
+#[test]
+fn unreadable_secrets_and_windows_are_not_reported_as_none() {
+    let lab = Lab::new();
+    lab.plugin("windows.windows.Windows", "[]");
+    assert!(lab.fails(&["wndscan", "case"]).contains("cannot read this version"));
+    assert_eq!(status_of(&lab.snapshot(), "wndscan").status, "unsupported");
+
+    // Not installed, then paged out, then really empty.
+    assert!(lab.fails(&["sam", "case"]).contains("needs pycryptodome"));
+    lab.plugin("windows.registry.hashdump", "[]");
+    fs::write(lab.path("fake/windows.registry.hashdump.stderr"), "WARNING  volatility3.plugins.windows.registry.hashdump: Hbootkey is not valid").unwrap();
+    assert!(lab.fails(&["sam", "case"]).contains("could not read data"));
+    assert_eq!(status_of(&lab.snapshot(), "sam").status, "failed");
+    lab.plugin("windows.registry.cachedump", "[]");
+    lab.ok(&["cached", "case"]);
+    assert_eq!(status_of(&lab.snapshot(), "cached").status, "empty");
+}

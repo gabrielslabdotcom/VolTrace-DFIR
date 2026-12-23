@@ -305,3 +305,5 @@ fieldset + fieldset { border-top: 1px solid var(--line); padding-top: 14px; }
 [data-status="unsupported"] > i, [data-status="unsupported"] > td > i { background: none; border: 1.5px solid var(--medium); border-radius: 0; }
 nav em { white-space: nowrap; }
 nav em:is([data-status="stopped"], [data-status="unsupported"], [data-status="partly"]) { color: var(--medium); }
+.features { width: 100%; display: grid; gap: 6px; } .features dl { display: grid; gap: 4px; }
+.features dl > div { display: flex; justify-content: space-between; gap: 16px; } .features dd { color: var(--medium); text-align: right; }

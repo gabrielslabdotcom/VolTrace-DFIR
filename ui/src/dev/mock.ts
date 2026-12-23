@@ -33,6 +33,11 @@ export function install() {
       case "create_case": return `/cases/${args.name}.voltrace`;
       case "volatility_path": return params.has("empty") ? null : "/tools/volatility3/vol";
       case "volatility2_path": case "get_latest_narrative": return null;
+      case "check_volatility": return { version: "Volatility 3 2.28.2", features: [
+        { label: "Processes", available: true, note: null },
+        { label: "Account hashes and secrets", available: false, note: "Needs pycryptodome" },
+        { label: "File system events in the timeline", available: false, note: "Needs yara-python" },
+      ] };
       case "get_app_version": return "development";
       case "get_ai_config": return { endpoint: "http://127.0.0.1:11434/v1", model: "llama3.2", apiKey: null, mode: "local" };
       case "has_ai_key": return false;

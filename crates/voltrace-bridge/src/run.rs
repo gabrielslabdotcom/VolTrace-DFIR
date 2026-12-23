@@ -102,6 +102,8 @@ impl JobKind {
 struct Engine {
     case_dir: PathBuf,
     dump: String,
+    /// Ask Volatility 3 for a body file in this folder instead of rows.
+    body: Option<PathBuf>,
 }
 
 /// Finished plugin process.
@@ -142,7 +144,10 @@ impl Output {
         const VOLATILITY_2: &[&str] = &[
             "clipboard", "sam", "lsa", "cached", "filescan", "timeliner", "wndscan", "shellbags", "connscan",
         ];
-        if self.slug.starts_with("vol2_") || VOLATILITY_2.contains(&self.slug.as_str()) {
+        // Volatility 3 plugin names contain a dot. Older cases used these
+        // names for Volatility 2 output.
+        let old = !self.plugin.contains('.') && VOLATILITY_2.contains(&self.slug.as_str());
+        if self.slug.starts_with("vol2_") || old {
             "volatility2"
         } else {
             "volatility3"
@@ -271,14 +276,15 @@ fn dispatch(case: &Case, kind: JobKind) -> Result<(), BridgeError> {
         JobKind::FillIn => all(vec![run_command_lines(case), run_modules(case), run_dlls(case)]),
         JobKind::Clipboard => run_vol2(case, "clipboard", "clipboard", true),
         // Volatility 2.6 has no JSON output for hashdump.
-        JobKind::Sam => run_vol2(case, "sam", "hashdump", false),
-        JobKind::Lsa => run_vol2(case, "lsa", "lsadump", true),
-        JobKind::Cached => run_vol2(case, "cached", "cachedump", true),
+        JobKind::Sam => run_either(case, "sam", "windows.registry.hashdump", "hashdump", false),
+        JobKind::Lsa => run_either(case, "lsa", "windows.registry.lsadump", "lsadump", true),
+        JobKind::Cached => run_either(case, "cached", "windows.registry.cachedump", "cachedump", true),
         JobKind::SuggestProfile => run_suggest_profile(case),
         JobKind::Connscan => run_connscan(case),
-        JobKind::Filescan => run_vol2(case, "filescan", "filescan", true),
-        JobKind::Timeliner => run_vol2(case, "timeliner", "timeliner", true),
-        JobKind::Wndscan => run_vol2(case, "wndscan", "wndscan", true),
+        JobKind::Filescan => run_either(case, "filescan", "windows.filescan", "filescan", true),
+        JobKind::Timeliner => run_either(case, "timeliner", TIMELINER, "timeliner", true),
+        // The short name also matches windows.windowstations.
+        JobKind::Wndscan => run_either(case, "wndscan", "windows.windows.Windows", "wndscan", true),
         JobKind::Shellbags => run_vol2(case, "shellbags", "shellbags", true),
         JobKind::LdrModules => run_ldr_modules(case),
         // Quickest first, so results appear while the slow ones run.
@@ -486,6 +492,18 @@ fn succeeded(run: PluginRun) -> Result<PluginRun, BridgeError> {
                 .into(),
         ));
     }
+    if let Some(library) = missing_library(&run) {
+        return Err(BridgeError::Message(format!(
+            "{} needs {library}, which this copy of Volatility 3 does not have. Install it where Volatility 3 is installed.",
+            run.plugin
+        )));
+    }
+    if parse::memory_unreadable(&run.stderr) {
+        return Err(BridgeError::Message(format!(
+            "{} could not read data it needs from this image. Windows may have moved it to disk. This does not mean that there is nothing to find.",
+            run.plugin
+        )));
+    }
     if parse::plugin_missing(&run.stderr, run.status) {
         return Err(BridgeError::Message(format!(
             "This copy of Volatility 3 does not have {}. A newer version may.",
@@ -505,6 +523,12 @@ fn succeeded(run: PluginRun) -> Result<PluginRun, BridgeError> {
     Err(BridgeError::Message(format!("{} failed (exit status {}). {cause}", run.plugin, run.status)))
 }
 
+/// Volatility 3 leaves out a plugin when a library it needs is not installed.
+fn missing_library(run: &PluginRun) -> Option<&'static str> {
+    let hashes = ["hashdump", "lsadump", "cachedump"].iter().any(|name| run.plugin.ends_with(name));
+    (parse::plugin_missing(&run.stderr, run.status) && run.plugin.contains('.') && hashes).then_some("pycryptodome")
+}
+
 fn run_vol3(case: &Case, kind: &str, slug: &str, names: &[&str]) -> Result<(), BridgeError> {
     record(case, kind, names[0], |session| {
         succeeded(session.vol3(slug, names, &[])?)?;
@@ -521,6 +545,58 @@ fn run_malware(case: &Case, kind: &str, plugin: &str) -> Result<(), BridgeError>
 fn run_vol2(case: &Case, kind: &str, plugin: &str, json: bool) -> Result<(), BridgeError> {
     record(case, kind, plugin, |session| {
         succeeded(session.vol2(session.kind, plugin, json)?)?;
+        Ok(())
+    })
+}
+
+const TIMELINER: &str = "timeliner.Timeliner";
+
+/// Events that no other choice collects. Processes, DLLs, connections and
+/// registry entries are in the timeline already.
+const TIMELINE_SOURCES: &[&str] =
+    &["--create-bodyfile", "--plugin-filter", "thrdscan", "unloadedmodules", "symlinkscan", "mftscan"];
+
+/// Volatility 3 first. Volatility 2 runs only when Volatility 3 has no such
+/// plugin or cannot read this version of Windows, never because it found nothing.
+fn run_either(case: &Case, kind: &str, plugin: &str, plugin2: &str, json: bool) -> Result<(), BridgeError> {
+    record(case, kind, plugin, |session| {
+        let mut extra: &[&str] = &[];
+        if kind == "timeliner" {
+            // The normal output gives every row the dates of the last item
+            // (Volatility 2.28). The body file has the right ones.
+            session.engine.body = Some(case.dir().join("jobs").join(session.job.to_string()).join("body"));
+            extra = TIMELINE_SOURCES;
+        }
+        let run = session.vol3(kind, &[plugin], extra)?;
+        let other = parse::plugin_missing(&run.stderr, run.status)
+            || parse::unsupported(&run.stderr).is_some()
+            || parse::symbol_failure(&run.stderr, run.status);
+        // Every image has threads, and every desktop has windows.
+        let implausible = run.status == 0
+            && match kind {
+                "timeliner" => parse::parse_timeliner(&run.stdout, "volatility3")?.is_empty(),
+                "wndscan" => parse::no_rows(&run.stdout),
+                _ => false,
+            };
+        if run.status == 0 && !implausible {
+            return Ok(());
+        }
+        let first = if implausible {
+            Err(BridgeError::Unsupported(format!(
+                "{plugin} returned nothing, although every running Windows has some. It probably cannot read this version."
+            )))
+        } else {
+            succeeded(run).map(drop)
+        };
+        if !(other || implausible) || require_vol2(case).is_err() {
+            return first;
+        }
+        session.outputs.clear();
+        session.notes.push(format!("Volatility 3 could not do this. Trying Volatility 2 {plugin2}."));
+        let second = succeeded(session.vol2(&format!("vol2_{kind}"), plugin2, json)?).map(drop);
+        if second.is_err() {
+            return all(vec![first, second]);
+        }
         Ok(())
     })
 }
@@ -1100,7 +1176,11 @@ fn read_outputs(
         )?;
         let plugin = plugins
             .iter()
-            .find(|plugin| plugin.rsplit('.').next() == Some(slug.trim_start_matches("vol2_")))
+            .find(|plugin| {
+                // After a fallback the run names a plugin from each version.
+                let second = slug.starts_with("vol2_");
+                second != plugin.contains('.') && (second || plugin.rsplit('.').next() == Some(slug.as_str()))
+            })
             .or(plugins.first())
             .map(|plugin| (*plugin).to_string())
             .unwrap_or_default();
@@ -1138,6 +1218,93 @@ pub fn configured_volatility() -> Option<String> {
 /// The Volatility 2 path that a local run would use, if one is set.
 pub fn configured_volatility2() -> Option<String> {
     saved_volatility2().or_else(|| trimmed_path(std::env::var("VOLTRACE_VOL2").ok()))
+}
+
+/// What this copy of Volatility 3 can do, for Settings.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VolatilityCheck {
+    pub version: String,
+    pub features: Vec<Feature>,
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Feature {
+    pub label: &'static str,
+    pub available: bool,
+    /// Why not, and what would help.
+    pub note: Option<String>,
+}
+
+/// Feature, and its plugins with every name they have had.
+const FEATURES: &[(&str, &[&[&str]])] = &[
+    ("Processes", &[&["windows.pslist"], &["windows.psscan"], &["windows.cmdline"], &["windows.malware.psxview", "windows.psxview"]]),
+    ("Connections", &[&["windows.netscan"], &["windows.netstat"]]),
+    ("Injections", &[&["windows.malware.malfind", "windows.malfind"], &["windows.vadinfo"]]),
+    ("Loader lists, DLLs and kernel modules", &[&["windows.malware.ldrmodules", "windows.ldrmodules"], &["windows.dlllist"], &["windows.modules"]]),
+    ("Autostart and program history", &[&["windows.svcscan"], &["windows.registry.scheduled_tasks", "windows.scheduled_tasks"], &["windows.registry.printkey"], &["windows.registry.userassist"], &["windows.shimcachemem"]]),
+    ("Console text", &[&["windows.cmdscan"], &["windows.consoles"]]),
+    ("Process owners", &[&["windows.getsids"]]),
+    ("Amcache", &[&["windows.registry.amcache", "windows.amcache"]]),
+    ("Hidden services and drivers", &[&["windows.malware.svcdiff", "windows.svcdiff"], &["windows.malware.drivermodule", "windows.drivermodule"]]),
+    ("Process tampering", &[&["windows.malware.pebmasquerade", "windows.pebmasquerade"], &["windows.malware.processghosting", "windows.processghosting"], &["windows.malware.hollowprocesses", "windows.hollowprocesses"]]),
+    ("Suspicious threads", &[&["windows.malware.suspicious_threads", "windows.suspicious_threads"]]),
+    ("Tampered logging", &[&["windows.etwpatch"]]),
+    ("Files", &[&["windows.filescan"]]),
+    ("Window titles", &[&["windows.windows"]]),
+    ("Extra timeline events", &[&["timeliner"]]),
+    ("File system events in the timeline", &[&["windows.mftscan"]]),
+    ("Account hashes and secrets", &[&["windows.registry.hashdump"], &["windows.registry.lsadump"], &["windows.registry.cachedump"]]),
+];
+
+/// Ask the chosen Volatility 3 which plugins it can load.
+pub fn check_volatility() -> Result<VolatilityCheck, BridgeError> {
+    let executable = resolve_local_vol3(saved_volatility(), std::env::var("VOLTRACE_VOL3").ok());
+    let output = Command::new(&executable)
+        .arg("-h")
+        // Argparse wraps long lines at the width of the terminal.
+        .env("COLUMNS", "200")
+        .env("PYTHONIOENCODING", "utf-8")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| BridgeError::Message(format!("Could not start {executable}. {error}")))?;
+    let text = format!("{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    let version = parse::tool_version(&text).ok_or_else(|| BridgeError::Message("That program is not Volatility 3.".into()))?;
+    if !version.starts_with("Volatility 3") {
+        return Err(BridgeError::Message(format!("{version} is chosen here. Choose a Volatility 3 executable.")));
+    }
+    Ok(VolatilityCheck { version, features: features(&text) })
+}
+
+fn features(help: &str) -> Vec<Feature> {
+    let (listed, broken) = help.split_once("could not be loaded").unwrap_or((help, ""));
+    // A plugin line is "    windows.pslist.PsList", sometimes with a description.
+    let has = |name: &str| {
+        listed.lines().any(|line| {
+            line.trim_start().strip_prefix(name).and_then(|rest| rest.strip_prefix('.')).is_some_and(|rest| rest.starts_with(char::is_uppercase))
+        })
+    };
+    let failed = |name: &str| {
+        broken.split([',', '\n']).any(|part| part.trim().strip_prefix("volatility3.plugins.") == Some(name))
+    };
+    FEATURES
+        .iter()
+        .map(|(label, plugins)| {
+            let missing: Vec<&str> = plugins.iter().filter(|names| !names.iter().any(|name| has(name))).map(|names| names[0]).collect();
+            let library = match *label {
+                "Account hashes and secrets" => "pycryptodome",
+                "File system events in the timeline" => "yara-python",
+                _ => "a library that is not installed",
+            };
+            let note = match missing.first() {
+                None => None,
+                Some(_) if plugins.iter().flat_map(|names| names.iter()).any(|name| failed(name)) => Some(format!("Needs {library}")),
+                Some(_) => Some(format!("This version does not have {}", missing.join(", "))),
+            };
+            Feature { label, available: missing.is_empty(), note }
+        })
+        .collect()
 }
 
 pub fn save_volatility(executable: &Path) -> Result<(), BridgeError> {
@@ -1182,6 +1349,7 @@ fn engine(case: &Case) -> Result<Engine, BridgeError> {
     Ok(Engine {
         case_dir: case.dir().to_path_buf(),
         dump: image.path,
+        body: None,
     })
 }
 
@@ -1193,17 +1361,18 @@ impl Engine {
     /// Everything after the executable.
     fn vol3_args(&self, plugin: &str, extra: &[&str]) -> Vec<String> {
         let cache = data_dir();
-        let mut args = vec![
-            "-f".into(),
-            self.dump.clone(),
-            "-r".into(),
-            "json".into(),
+        let mut args = vec!["-f".into(), self.dump.clone(), "-r".into()];
+        match &self.body {
+            Some(folder) => args.extend(["none".into(), "-o".into(), folder.display().to_string()]),
+            None => args.push("json".into()),
+        }
+        args.extend([
             "--cache-path".into(),
             cache.display().to_string(),
             "-s".into(),
             cache.join("symbols").display().to_string(),
             plugin.into(),
-        ];
+        ]);
         args.extend(extra.iter().map(|part| (*part).to_string()));
         args
     }
@@ -1227,7 +1396,18 @@ impl Engine {
         }
         let mut command = Command::new(self.vol3());
         command.args(self.vol3_args(plugin, extra));
-        self.finish(command, on_log)
+        let Some(folder) = &self.body else { return self.finish(command, on_log) };
+        if let Err(error) = std::fs::create_dir_all(folder) {
+            return PluginRun::failed(format!("could not create {}: {error}", folder.display()));
+        }
+        let mut run = self.finish(command, on_log);
+        // The body file is the result, so it is what the case stores.
+        let body = std::fs::read(folder.join("volatility.body")).unwrap_or_default();
+        run.stdout = String::from_utf8_lossy(&body).into_owned();
+        run.replaced = std::str::from_utf8(&body).is_err();
+        run.raw_stdout = body;
+        let _ = std::fs::remove_dir_all(folder);
+        run
     }
 
     fn run_vol2_args(&self, executable: &str, args: &[&str], on_log: impl FnMut(&str)) -> PluginRun {
@@ -1310,5 +1490,17 @@ mod tests {
         );
         assert_eq!(resolve_local_vol3(None, None), "vol");
         assert_eq!(resolve_local_vol3(Some("  ".into()), Some("  ".into())), "vol");
+    }
+
+    #[test]
+    fn features_name_what_is_missing() {
+        let help = "Volatility 3 Framework 2.28.2\n    timeliner.Timeliner\n    windows.filescan.FileScan  Scans for files\n    windows.windowstations.WindowStations\n    windows.malfind.Malfind\n    windows.vadinfo.VadInfo\n\nThe following plugins could not be loaded (use -vv to see why):\nvolatility3.plugins.windows.mftscan, volatility3.plugins.windows.registry.cachedump,\nvolatility3.plugins.windows.registry.hashdump";
+        let found = features(help);
+        let of = |label: &str| found.iter().find(|feature| feature.label == label).unwrap();
+        assert!(of("Files").available && of("Injections").available && of("Extra timeline events").available);
+        assert_eq!(of("Account hashes and secrets").note.as_deref(), Some("Needs pycryptodome"));
+        assert_eq!(of("File system events in the timeline").note.as_deref(), Some("Needs yara-python"));
+        // windowstations is a different plugin.
+        assert_eq!(of("Window titles").note.as_deref(), Some("This version does not have windows.windows"));
     }
 }

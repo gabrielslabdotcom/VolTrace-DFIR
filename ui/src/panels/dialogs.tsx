@@ -1,6 +1,6 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { api, type AiProviderConfig, type JobRecord, type Snapshot } from "../api";
+import { api, type AiProviderConfig, type JobRecord, type Snapshot, type VolatilityCheck } from "../api";
 import { Choice, Dialog } from "../components/ui";
 import { DATASETS, JOBS, VOL2_PROFILES, combinedStatus, jobLabel, vol2Blocked } from "../lib/catalog";
 import { ago, count, duration, message } from "../lib/format";
@@ -16,7 +16,7 @@ export function RunDialog({ snap, initial, volatility2, onRun, onClose }: {
   const blocked = vol2Blocked(snap, volatility2);
   const results = (id: string) => snap.coverage.filter((item) => DATASETS[item.key]?.job === id || (id === "connscan" && item.key === "network"));
   const [chosen, setChosen] = useState(() => new Set(
-    initial.length ? initial : JOBS.filter((job) => !job.vol2 && !job.slow && (["failed", "interrupted", "stopped", "outdated"].includes(combinedStatus(results(job.id))) || results(job.id).some((item) => item.status === "not_run"))).map((job) => job.id)));
+    initial.length ? initial : JOBS.filter((job) => !job.vol2 && !job.slow && !job.secret && (["failed", "interrupted", "stopped", "outdated"].includes(combinedStatus(results(job.id))) || results(job.id).some((item) => item.status === "not_run"))).map((job) => job.id)));
   const ready = JOBS.filter((job) => chosen.has(job.id) && !(job.vol2 && blocked)).map((job) => job.id);
   const group = (vol2: boolean) => JOBS.filter((job) => Boolean(job.vol2) === vol2).map((job) => {
     const items = results(job.id);
@@ -33,7 +33,7 @@ export function RunDialog({ snap, initial, volatility2, onRun, onClose }: {
             return next;
           })}
         />
-        <span><strong>{job.label}</strong><small>{job.about}{job.slow && ". Takes several minutes"}</small></span>
+        <span><strong>{job.label}</strong><small>{job.about}{job.slow && ". Takes several minutes"}{job.secret && ". Stores credentials in the case"}</small></span>
         <span className="result" data-status={status}>{RESULT[status] ?? count(total, "row")}</span>
       </label>
     );
@@ -103,6 +103,26 @@ export function ActivityDialog({ jobs, running, onStop, onClose }: {
   );
 }
 
+/** Lists only what is missing, so a complete install takes one line. */
+function FeatureCheck({ executable }: { executable: string }) {
+  const [result, setResult] = useState<VolatilityCheck | string | null>(null);
+  useEffect(() => {
+    let current = true;
+    setResult(null);
+    api.checkVolatility().then((found) => current && setResult(found), (error) => current && setResult(message(error)));
+    return () => { current = false; };
+  }, [executable]);
+  if (result == null) return <p className="hint" role="status">Checking which features it has</p>;
+  if (typeof result === "string") return <p className="caution" role="status">{result}</p>;
+  const missing = result.features.filter((feature) => !feature.available);
+  return (
+    <div className="features" role="status">
+      <p>{result.version}. {missing.length ? `${result.features.length - missing.length} of ${result.features.length} features available.` : "All features available."}</p>
+      {missing.length > 0 && <dl>{missing.map((feature) => <div key={feature.label}><dt>{feature.label}</dt><dd>{feature.note}</dd></div>)}</dl>}
+    </div>
+  );
+}
+
 export type Appearance = { theme: "system" | "light" | "dark"; density: "compact" | "comfortable" };
 
 /** Volatility 2 lists its guesses on a "Suggested Profile(s)" line. */
@@ -152,10 +172,11 @@ export function SettingsDialog({ dir, snap, volatility, volatility2, config, has
         <legend>Volatility 3</legend>
         <p className="mono path">{volatility ?? "Not set"}</p>
         <button type="button" onClick={() => choose(api.setVolatilityPath)}>Choose executable</button>
+        {volatility && <FeatureCheck executable={volatility} />}
       </fieldset>
       <fieldset>
         <legend>Volatility 2 (optional)</legend>
-        <p className="hint">Needed for clipboard, shellbags, account hashes and Windows XP connections.</p>
+        <p className="hint">Needed for clipboard, shellbags and Windows XP connections. For files, window titles, account hashes and the timeline, it is used only when Volatility 3 cannot read the image.</p>
         <p className="mono path">{volatility2 ?? "Not set"}</p>
         <button type="button" onClick={() => choose(api.setVolatility2Path)}>Choose executable</button>
         {dir && (
