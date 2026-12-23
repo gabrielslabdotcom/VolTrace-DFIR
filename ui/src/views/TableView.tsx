@@ -1,14 +1,15 @@
-import { useDeferredValue, useMemo, type RefObject } from "react";
+import { useDeferredValue, useMemo, useRef, type RefObject } from "react";
 import type { Coverage, ProcessRow, Snapshot } from "../api";
 import { DataTable, type Entry } from "../components/DataTable";
 import { Choice, Empty, Icon } from "../components/ui";
 import { DATASETS, combinedStatus, coverageFor, statusText } from "../lib/catalog";
 import { ago, count } from "../lib/format";
+import { rowText, termsOf } from "../lib/search";
 import { processTree, type AnySpec } from "./tables";
 
 export type Filter = { query: string; facet: string; tree: boolean };
 
-export function TableView({ spec, snap, entries, filter, onFilter, selected, onSelect, rowHeight, searchRef, onRun, onActivity, busy }: {
+export function TableView({ spec, snap, entries, filter, onFilter, selected, onSelect, rowHeight, searchRef, onRun, onActivity, onSave, busy }: {
   spec: AnySpec;
   snap: Snapshot;
   entries: Entry<unknown>[];
@@ -20,28 +21,18 @@ export function TableView({ spec, snap, entries, filter, onFilter, selected, onS
   searchRef: RefObject<HTMLInputElement>;
   onRun: () => void;
   onActivity: () => void;
+  onSave: (rows: Entry<unknown>[], filter: string) => void;
   busy: boolean;
 }) {
+  const order = useRef<Entry<unknown>[]>([]);
   const coverage = coverageFor(snap, spec.datasets);
   const query = useDeferredValue(filter.query);
   const facet = spec.facets?.find((item) => item.id === filter.facet) ?? spec.facets?.[0];
 
-  const text = useMemo(() => {
-    const cache = new WeakMap<object, string>();
-    return (row: unknown) => {
-      const known = cache.get(row as object);
-      if (known != null) return known;
-      const cells = [...spec.columns.map((column) => column.value(row)), ...(spec.search?.(row) ?? [])];
-      const made = cells.filter((cell) => cell != null).join("\n").toLowerCase();
-      cache.set(row as object, made);
-      return made;
-    };
-  }, [spec]);
-
   const matching = useMemo(() => {
-    const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
-    return terms.length ? entries.filter(({ row }) => terms.every((term) => text(row).includes(term))) : entries;
-  }, [entries, query, text]);
+    const terms = termsOf(query);
+    return terms.length ? entries.filter(({ row }) => terms.every((term) => rowText(spec, row).includes(term))) : entries;
+  }, [entries, query, spec]);
 
   const shown = useMemo(() => {
     const passed = facet ? matching.filter(({ row }) => facet.test(row)) : matching;
@@ -63,6 +54,7 @@ export function TableView({ spec, snap, entries, filter, onFilter, selected, onS
             <Icon name="search" />
             <input
               ref={searchRef} type="search" value={filter.query} placeholder="Filter rows" aria-label="Filter rows"
+              autoCorrect="off" autoCapitalize="off" spellCheck={false}
               onChange={(event) => onFilter({ query: event.target.value })}
             />
             <kbd>/</kbd>
@@ -77,6 +69,8 @@ export function TableView({ spec, snap, entries, filter, onFilter, selected, onS
           <span className="tally" role="status">
             {shown.length.toLocaleString("en-US")} of {count(entries.length, "row")}
           </span>
+          <button type="button" disabled={busy || !shown.length} title="Save these rows, in this order, with the run they came from"
+            onClick={() => onSave(order.current, [filter.query.trim(), facet && facet.id !== "all" ? facet.label : ""].filter(Boolean).join(" · "))}>Save CSV</button>
         </div>
       )}
       {entries.length === 0 ? <NoRows items={coverage} timeline={spec.view === "timeline"} onRun={onRun} busy={busy} /> : shown.length === 0 ? (
@@ -87,7 +81,7 @@ export function TableView({ spec, snap, entries, filter, onFilter, selected, onS
       ) : (
         <DataTable
           key={`${spec.view}${filter.tree}`} label={spec.view} columns={spec.columns} entries={shown} selected={selected}
-          onSelect={onSelect} rowHeight={rowHeight} sortable={!(spec.view === "processes" && filter.tree)} initialSort={spec.sort ?? null}
+          onSelect={onSelect} rowHeight={rowHeight} sortable={!(spec.view === "processes" && filter.tree)} initialSort={spec.sort ?? null} order={order}
         />
       )}
     </div>

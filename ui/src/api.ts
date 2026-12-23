@@ -26,6 +26,19 @@ export type Coverage = {
   elapsedMs: number | null;
 };
 
+export type MemoryHit = { pid: number | null; process: string | null; title: string; detail: string; link: ProcessLink | null };
+type Hits = { total: number; rows: MemoryHit[] };
+export type MemoryHits = { dlls: Hits; ranges: Hits };
+
+/** A table as it is on screen, ready to save. */
+export type ViewExport = {
+  view: string;
+  filter: string;
+  revision: string;
+  header: string[];
+  rows: { cells: (string | number | null)[]; dataset: string | null; evidenceId: string | null; link: ProcessLink | null }[];
+};
+
 export type TraceState = { state: "missing" | "current" | "stale"; newerRuns: number; reason: string | null };
 
 export type CaseStatus = {
@@ -569,6 +582,8 @@ export const api = {
   getLatestNarrative: (dir: string) => invoke<AiNarrative | null>("get_latest_narrative", { dir }),
   processDlls: (dir: string, pid: number) => invoke<DllRow[]>("process_dlls", { dir, pid }),
   processVads: (dir: string, pid: number) => invoke<VadRow[]>("process_vads", { dir, pid }),
+  searchMemory: (dir: string, query: string) => invoke<MemoryHits>("search_memory", { dir, query }),
+  saveView: (dir: string, dest: string, view: ViewExport) => invoke<void>("save_view", { dir, dest, view }),
   launchCase: () => invoke<string | null>("launch_case"),
   volatilityPath: () => invoke<string | null>("volatility_path"),
   setVolatilityPath: (executable: string) => invoke<void>("set_volatility_path", { executable }),

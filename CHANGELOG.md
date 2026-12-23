@@ -7,10 +7,13 @@
 - Files, SAM hashes, LSA secrets, cached domain hashes and extra timeline events from Volatility 3. Until now they needed Volatility 2, which has no profile for current Windows versions
 - A feature check in **Settings**, and `voltrace-cli check`: which features the chosen Volatility 3 has, and what is missing, such as `pycryptodome` for account hashes
 - What each Timeliner date means, such as **thread started** or **driver unloaded**
+- **Search all evidence**, at the top of the window: every table, DLLs and memory ranges at once. It also lists what was not searched because no plugin has read it yet
+- **Save CSV** on every table: the rows on screen, in that order, with their evidence IDs, the plugin run they came from, and the image SHA-256
 
 ### Changed
 
 - Volatility 2 runs for these only when Volatility 3 does not have the plugin or cannot read this version of Windows. Finding nothing is a result, and does not start Volatility 2
+- The filter on a table also matches values that have no column, such as offsets
 - Account hashes and secrets are not selected for you, because they store credentials in the case
 - Timeliner collects only events that VolTrace does not read elsewhere, so the timeline has no duplicates
 

@@ -1,20 +1,22 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import { api, type AiProviderConfig, type LdrModuleRow } from "./api";
 import { Empty, Icon, Section, Splitter } from "./components/ui";
 import { useCase } from "./hooks/useCase";
 import { DATASETS, NAV, combinedStatus, coverageFor, jobLabel, type NavItem, type ViewId } from "./lib/catalog";
-import { fileName, message } from "./lib/format";
+import { count, fileName, message } from "./lib/format";
 import { useStored } from "./lib/stored";
 import { ActivityDialog, ReplaceDialog, RunDialog, SettingsDialog, type Appearance } from "./panels/dialogs";
 import { Inspector } from "./panels/Inspector";
 import { Overview } from "./views/Overview";
 import { Report } from "./views/Report";
+import { Search } from "./views/Search";
 import { TableView, type Filter } from "./views/TableView";
 import { Threads } from "./views/Threads";
 import { NodeLinks, Trace } from "./views/Trace";
 import { Welcome } from "./views/Welcome";
-import { buildIndex, suspicious, tableFor, type Place } from "./views/tables";
+import type { Entry } from "./components/DataTable";
+import { buildIndex, suspicious, tableFor, viewRows, type AnySpec, type Place } from "./views/tables";
 
 type Notice = { kind: "ok" | "warn" | "error"; text: string; path?: string };
 type OpenDialog = { kind: "run"; jobs: string[] } | { kind: "settings" } | { kind: "activity" } | { kind: "replace"; path: string } | null;
@@ -68,6 +70,8 @@ function CaseWindow({ dir, onClose, setup, loadSetup, dialog, setDialog, appeara
   const [working, setWorking] = useState<string | null>(null);
   const [width, setWidth] = useStored<number>("details", 380);
   const search = useRef<HTMLInputElement>(null);
+  const everywhere = useRef<HTMLInputElement>(null);
+  const [query, setQuery] = useState("");
 
   const index = useMemo(() => buildIndex(snap), [snap]);
   const busy = Boolean(status?.busy);
@@ -98,11 +102,14 @@ function CaseWindow({ dir, onClose, setup, loadSetup, dialog, setDialog, appeara
     const onKey = (event: KeyboardEvent) => {
       if (document.querySelector("dialog[open]")) return;
       const typing = event.target instanceof HTMLElement && event.target.matches("input, textarea, select");
-      if (event.key === "/" && !typing && search.current) {
+      if ((event.metaKey || event.ctrlKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        everywhere.current?.select();
+      } else if (event.key === "/" && !typing && search.current) {
         event.preventDefault();
         search.current.focus();
-      } else if (event.key === "Escape" && event.target === search.current) {
-        search.current?.blur();
+      } else if (event.key === "Escape" && (event.target === search.current || event.target === everywhere.current)) {
+        (event.target as HTMLElement).blur();
       } else if (event.key === "ArrowLeft" && event.altKey && !typing) {
         event.preventDefault();
         back();
@@ -166,6 +173,14 @@ function CaseWindow({ dir, onClose, setup, loadSetup, dialog, setDialog, appeara
       ? { kind: "ok", text: "Case exported. Every file matches its recorded hash.", path: result.dest }
       : { kind: "warn", text: `${check.ok ? "Case exported and verified, with warnings" : "Case exported, but verification failed"}: ${problems.join("; ") || "the manifest does not match"}`, path: result.dest };
   });
+  const saveView = (table: AnySpec, rows: Entry<unknown>[], filter: string) => attempt(null, async () => {
+    const dest = await save({ defaultPath: `${fileName(dir).replace(/\.voltrace$/, "")}-${table.view}.csv`, filters: [{ name: "CSV", extensions: ["csv"] }] });
+    if (!dest) return;
+    await api.saveView(dir, dest, { view: table.view, filter, revision, ...viewRows(table, rows) });
+    return table.view === "accounts"
+      ? { kind: "warn", text: `Saved ${count(rows.length, "row")}. This file contains credentials.`, path: dest }
+      : { kind: "ok", text: `Saved ${count(rows.length, "row")} to ${fileName(dest)}.`, path: dest };
+  });
   const startThread = (id: string, title: string) => attempt(null, async () => {
     if (!graph || status?.trace.state === "stale") await api.buildTraceGraph(dir);
     const made = await api.startEvidenceThread(dir, id, title);
@@ -201,6 +216,13 @@ function CaseWindow({ dir, onClose, setup, loadSetup, dialog, setDialog, appeara
           {busy && status?.running?.log && <small>{status.running.log.trim().split(/[\r\n]+/).at(-1)}</small>}
         </button>
         <span className="spacer" />
+        <label className="search everywhere">
+          <Icon name="search" />
+          <input ref={everywhere} type="search" value={query} placeholder="Search all evidence" aria-label="Search all evidence" autoCorrect="off" autoCapitalize="off" spellCheck={false} disabled={!snap}
+            onChange={(event) => { setQuery(event.target.value); if (view !== "search") go("search"); }}
+            onKeyDown={(event) => { if (event.key === "Enter" && view !== "search") go("search"); }} />
+          <kbd>{/Mac/.test(navigator.userAgent) ? "⌘K" : "Ctrl K"}</kbd>
+        </label>
         <button type="button" disabled={busy || working != null || !snap?.processes.length} onClick={exportCase}>Export case</button>
         <button type="button" className="primary" disabled={busy || !snap?.image || needsVolatility} onClick={() => setDialog({ kind: "run", jobs: [] })}
           title={needsVolatility ? "Set the Volatility 3 executable in Settings first" : undefined}><Icon name="play" />Run analysis</button>
@@ -234,7 +256,11 @@ function CaseWindow({ dir, onClose, setup, loadSetup, dialog, setDialog, appeara
                 onFilter={(change) => setFilters((old) => ({ ...old, [view]: { ...(old[view] ?? NO_FILTER), ...change } }))}
                 selected={current} onSelect={(id) => setSelected((old) => ({ ...old, [view]: id }))} rowHeight={rowHeight}
                 searchRef={search} busy={busy} onRun={() => runFor(spec.datasets)} onActivity={() => setDialog({ kind: "activity" })}
+                onSave={(rows, filter) => saveView(spec, rows, filter)}
               />
+            ) : view === "search" ? (
+              <Search dir={dir} snap={snap} index={index} query={query} revision={revision} onOpen={(place) => go(place.view, place.id)}
+                onTable={(next, text) => { go(next); setFilters((old) => ({ ...old, [next]: { ...NO_FILTER, query: text, facet: "all" } })); }} />
             ) : view === "trace" ? (
               <Trace graph={graph} state={status?.trace ?? null} index={index} selected={current} busy={busy || working != null}
                 onSelect={(id) => setSelected((old) => ({ ...old, trace: id }))} onBuild={buildTrace} />

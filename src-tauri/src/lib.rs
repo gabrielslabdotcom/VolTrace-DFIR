@@ -12,7 +12,7 @@ use voltrace_core::{
     resolve_evidence, save_ai_config, test_ai_connection, verify_export_bundle, AiNarrative,
     AiProviderConfig, Case, CaseBrief, CaseStatus, EvidenceRecord, EvidenceThread, EvidenceThreadInput,
     ExportResult, GenerateNarrativeRequest, GenerateNarrativeResult, RedactionManifest,
-    RedactionOptions, Snapshot, TraceGraph,
+    RedactionOptions, MemoryHits, Snapshot, TraceGraph, ViewExport,
 };
 use tauri::Manager;
 
@@ -251,6 +251,21 @@ fn process_vads(dir: String, pid: i64) -> Result<Vec<voltrace_core::VadRow>, Str
         .map_err(|error| error.to_string())
 }
 
+/// DLLs and memory ranges are not part of the snapshot, so they are searched here.
+#[tauri::command(async)]
+fn search_memory(dir: String, query: String) -> Result<MemoryHits, String> {
+    Case::open(PathBuf::from(dir).as_path())
+        .and_then(|case| case.search_memory(&query, 200))
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command(async)]
+fn save_view(dir: String, dest: String, view: ViewExport) -> Result<(), String> {
+    Case::open(PathBuf::from(dir).as_path())
+        .and_then(|case| case.save_view(PathBuf::from(dest).as_path(), &view))
+        .map_err(|error| error.to_string())
+}
+
 #[tauri::command(async)]
 fn launch_case() -> Option<String> {
     std::env::args().skip(1).find(|arg| PathBuf::from(arg).join("case.db").is_file())
@@ -475,6 +490,8 @@ pub fn run() {
             set_analyst_label,
             process_dlls,
             process_vads,
+            search_memory,
+            save_view,
             launch_case,
             volatility_path,
             set_volatility_path,

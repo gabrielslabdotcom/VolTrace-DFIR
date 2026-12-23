@@ -13,6 +13,7 @@ mod capture;
 mod resolve;
 mod rules;
 mod trace;
+mod view;
 mod when;
 
 pub use ai::{
@@ -42,6 +43,7 @@ pub use image::ImageError;
 pub use link::{has_exited, ProcessIndex, ProcessLink};
 pub use paths::data_dir;
 pub use rules::{normalize_path, Flag};
+pub use view::{Hits, MemoryHit, MemoryHits, ViewCell, ViewExport, ViewRow};
 pub use when::{from_epoch, normalize as normalize_time};
 pub use migrate::{CASE_FORMAT_CURRENT, USER_VERSION};
 pub use capture::{read_pipes, Captured};

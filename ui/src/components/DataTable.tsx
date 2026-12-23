@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type MutableRefObject, type ReactNode } from "react";
 import { copyText } from "./ui";
 
 export type Cell = string | number | null | undefined;
@@ -11,6 +11,8 @@ export type Column<T> = {
   /** Used for sorting, filtering and copying. */
   value: (row: T) => Cell;
   render?: (row: T) => ReactNode;
+  /** The full value, for a saved file and for search, when the table shortens it. */
+  export?: (row: T) => Cell;
   mono?: boolean;
   numeric?: boolean;
   /** Sort largest first on the first click. */
@@ -39,7 +41,7 @@ function compareKeys(a: string | number | null, b: string | number | null, down:
   return down ? -order : order;
 }
 
-export function DataTable<T>({ label, columns, entries, selected, onSelect, rowHeight, sortable = true, initialSort = null }: {
+export function DataTable<T>({ label, columns, entries, selected, onSelect, rowHeight, sortable = true, initialSort = null, order: shownOrder }: {
   label: string;
   columns: Column<T>[];
   entries: Entry<T>[];
@@ -49,6 +51,8 @@ export function DataTable<T>({ label, columns, entries, selected, onSelect, rowH
   /** Off for trees, where order carries meaning. */
   sortable?: boolean;
   initialSort?: Sort;
+  /** Receives the rows in the order they are shown. */
+  order?: MutableRefObject<Entry<T>[]>;
 }) {
   const scroller = useRef<HTMLDivElement>(null);
   const [sort, setSort] = useState<Sort>(initialSort);
@@ -63,6 +67,7 @@ export function DataTable<T>({ label, columns, entries, selected, onSelect, rowH
       .sort((a, b) => compareKeys(a.key, b.key, sort.down))
       .map((item) => item.entry);
   }, [entries, columns, sort, sortable]);
+  useEffect(() => { if (shownOrder) shownOrder.current = rows; }, [rows, shownOrder]);
 
   useEffect(() => {
     const element = scroller.current;

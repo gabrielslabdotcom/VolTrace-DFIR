@@ -3,7 +3,7 @@ import type { Coverage, Snapshot } from "../api";
 export type ViewId =
   | "overview" | "processes" | "consoles" | "windows" | "network" | "injections" | "tampering" | "loader" | "modules"
   | "files" | "persistence" | "history" | "shellbags" | "clipboard" | "accounts" | "timeline" | "trace"
-  | "threads" | "report";
+  | "threads" | "report" | "search";
 
 export type NavItem = { id: ViewId; label: string; datasets: string[] };
 

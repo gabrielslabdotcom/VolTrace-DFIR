@@ -9,6 +9,8 @@ See [CHANGELOG.md](CHANGELOG.md) for release history.
 ## What's new in 0.6.0
 
 - **Files, account hashes and secrets, and extra timeline events** now come from Volatility 3, so they work on current Windows versions. Volatility 2 is a fallback
+- **Search all evidence** finds a name, path, address, PID or hash in every table at once
+- **Save CSV** saves the rows you are looking at, with the plugin run each one came from
 - **Settings** shows which features the chosen Volatility 3 has, and what is missing
 - Hashes that are not in the image, and window titles that Volatility 3 cannot read, are no longer reported as **None**
 
@@ -108,6 +110,21 @@ An empty table does not always mean a clean result, so each entry says which it 
 | Out of date | Trace was built before the newest results |
 
 Choosing a different image asks first, then clears every table and Trace, because those rows describe the old image. Stored plugin output, threads, and the audit log stay.
+
+### Searching and saving a table
+
+**Search all evidence** is at the top of the window (Command-K on Mac, Ctrl-K on Windows).
+
+- A row must contain every word you type. Case does not matter
+- An address that starts with `0x` also finds the stored memory range that contains it
+- It searches the values VolTrace stores. It does not search the image itself, the raw plugin output, Threads or the report
+- The end of the results lists what was not searched, because no plugin has read it yet
+
+**Save CSV**, above each table, saves the rows on screen in the order shown. It adds columns for the evidence ID, the matching process, the plugin run and the image SHA-256. Timeline rows come from many plugins, so they name no run.
+
+- Text that a spreadsheet would run as a formula gets a leading apostrophe, because malware can choose that text. **Export case** keeps the exact values, so take care when you open those files in a spreadsheet
+- A file saved from **Accounts** contains credentials
+- Save outside the case folder. The save is recorded in the audit log, with the file's SHA-256
 
 ### Flags
 

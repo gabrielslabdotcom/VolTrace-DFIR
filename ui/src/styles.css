@@ -143,6 +143,15 @@ aside { flex: none; max-width: 32vw; overflow-y: auto; background: var(--panel);
 .search .icon + input { padding-left: 28px; }
 .search kbd { position: absolute; right: 7px; font: 11px var(--mono); color: var(--soft); border: 1px solid var(--line); border-radius: 3px; padding: 0 4px; pointer-events: none; }
 .search input:focus + kbd, .search input:not(:placeholder-shown) + kbd { display: none; }
+.everywhere { position: relative; width: clamp(190px, 24vw, 320px); flex: none; }
+.results { padding: 14px 22px 48px; display: grid; gap: 18px; max-width: 1080px; width: 100%; }
+.results ul { list-style: none; margin-top: 6px; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+.results li + li { border-top: 1px solid var(--line); }
+.results li button { width: 100%; border: 0; border-radius: 0; text-align: left; padding: 6px 12px; display: grid; gap: 1px; }
+.results li button:focus-visible { outline-offset: -2px; }
+.results small { overflow-wrap: anywhere; }
+.hit { display: flex; gap: 8px; align-items: baseline; min-width: 0; } .hit strong { overflow-wrap: anywhere; font-weight: 600; }
+mark { background: var(--medium-bg); color: inherit; border-radius: 2px; }
 .tally { margin-left: auto; color: var(--soft); font-variant-numeric: tabular-nums; }
 .choice { display: inline-flex; min-height: 28px; justify-self: start; border: 1px solid var(--line); border-radius: 5px; overflow: hidden; }
 .choice button { border: 0; border-radius: 0; background: var(--panel); min-height: 26px; padding: 2px 9px; }
@@ -258,7 +267,8 @@ summary::-webkit-details-marker { display: none; }
 label:has(> input:not([type="checkbox"])), label:has(> textarea) { display: grid; gap: 3px; color: var(--soft); }
 label > :is(input, textarea) { color: var(--text); }
 .search > input { grid-column: 1; }
-.toolbar .search { display: flex; }
+:is(.toolbar, .topbar) .search { display: flex; }
+.toolbar .search { flex: 1 1 150px; max-width: 260px; }
 .actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .report { padding: 18px 22px 48px; display: grid; gap: 28px; max-width: 860px; user-select: text; }
 .panel { display: grid; gap: 10px; justify-items: start; grid-template-columns: minmax(0, 1fr); }

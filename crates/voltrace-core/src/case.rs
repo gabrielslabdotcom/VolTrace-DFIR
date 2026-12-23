@@ -1309,12 +1309,20 @@ impl Case {
     }
 
     pub fn list_vads_for_pid(&self, pid: i64) -> Result<Vec<VadRow>, CaseError> {
+        self.read_vads("WHERE pid = ?1", &[&pid])
+    }
+
+    pub fn list_vads(&self) -> Result<Vec<VadRow>, CaseError> {
+        self.read_vads("ORDER BY pid, rowid", &[])
+    }
+
+    fn read_vads(&self, clause: &str, values: &[&dyn rusqlite::ToSql]) -> Result<Vec<VadRow>, CaseError> {
         let conn = self.conn()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare(&format!(
             "SELECT pid, process, offset, start_vpn, end_vpn, tag, protection, private_memory, parent, file, commit_charge, source, raw_json, rowid
-             FROM vads WHERE pid = ?1",
-        )?;
-        let rows = stmt.query_map([pid], |row| {
+             FROM vads {clause}"
+        ))?;
+        let rows = stmt.query_map(values, |row| {
             Ok(VadRow {
                 pid: row.get(0)?,
                 process: row.get(1)?,
@@ -2030,7 +2038,7 @@ fn opt_num(value: Option<i64>) -> String {
     value.map(|n| n.to_string()).unwrap_or_default()
 }
 
-fn csv_cell(value: &str) -> String {
+pub(crate) fn csv_cell(value: &str) -> String {
     if value.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", value.replace('"', "\"\""))
     } else {

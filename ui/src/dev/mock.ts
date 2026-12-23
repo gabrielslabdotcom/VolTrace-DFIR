@@ -63,6 +63,13 @@ export function install() {
       case "delete_evidence_thread": threads = threads.filter((item) => item.id !== args.id); return null;
       case "process_dlls": return ["ntdll.dll", "kernel32.dll"].map((name, rowId) => ({ rowId, pid: args.pid, name, base: "0x7ff8a0000000", path: `C:\\Windows\\System32\\${name}` }));
       case "process_vads": return args.pid === 4120 ? vads : [];
+      case "search_memory": {
+        const rows = [{ pid: 4120, process: "svchost.exe", title: "hook.dll", detail: "C:\\Users\\Public\\hook.dll at 0x7ff810000000", link: { id: "obs:p4120", confidence: "direct" } }]
+          .filter((hit) => `${hit.title} ${hit.detail} ${hit.process} ${hit.pid}`.toLowerCase().includes(String(args.query).toLowerCase()));
+        return { dlls: { total: rows.length, rows }, ranges: { total: 0, rows: [] } };
+      }
+      case "save_view": console.log("save_view", JSON.stringify(args)); return null;
+      case "plugin:dialog|save": return "/reports/view.csv";
       case "raw_row": return JSON.stringify({ PID: 4120, ImageFileName: "svchost.exe", "Offset(V)": 24576 });
       case "resolve_evidence_cmd":
         return { evidenceId: args.evidenceId, resolutionStatus: "resolved", sourceRun: { id: 3, kind: "processes", plugin: "windows.pslist", command: null, outcome: "succeeded" }, sourceArtifact: { id: 3, relativePath: "jobs/3/pslist.stdout.json", sha256: "b".repeat(64), role: "stdout" }, rawJson: null };
