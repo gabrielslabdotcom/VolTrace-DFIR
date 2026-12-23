@@ -17,6 +17,8 @@ pub enum ImageError {
         path: String,
         source: std::io::Error,
     },
+    #[error("Stopped.")]
+    Stopped,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,7 +29,7 @@ pub struct RawImage {
 }
 
 /// Map a raw dump and hash it. Empty files are hashed without a mapping.
-pub fn inspect_raw(path: &Path) -> Result<RawImage, ImageError> {
+pub fn inspect_raw(path: &Path, stop: &dyn Fn() -> bool) -> Result<RawImage, ImageError> {
     let path_string = path.display().to_string();
     let file = File::open(path).map_err(|source| ImageError::Open {
         path: path_string.clone(),
@@ -49,7 +51,12 @@ pub fn inspect_raw(path: &Path) -> Result<RawImage, ImageError> {
             source,
         })?;
         let mut hasher = Sha256::new();
-        hasher.update(&map[..]);
+        for chunk in map.chunks(16 * 1024 * 1024) {
+            if stop() {
+                return Err(ImageError::Stopped);
+            }
+            hasher.update(chunk);
+        }
         hex_encode(&hasher.finalize())
     };
 
@@ -84,9 +91,19 @@ mod tests {
             let mut file = File::create(&path).unwrap();
             file.write_all(b"raw-memory").unwrap();
         }
-        let image = inspect_raw(&path).unwrap();
+        let image = inspect_raw(&path, &|| false).unwrap();
         assert_eq!(image.size, 10);
         assert_eq!(image.sha256, hex_encode(&Sha256::digest(b"raw-memory")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hashing_can_be_stopped() {
+        let dir = std::env::temp_dir().join(format!("voltrace-stop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sample.raw");
+        std::fs::write(&path, b"raw-memory").unwrap();
+        assert!(matches!(inspect_raw(&path, &|| true), Err(ImageError::Stopped)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -96,7 +113,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("empty.raw");
         File::create(&path).unwrap();
-        let image = inspect_raw(&path).unwrap();
+        let image = inspect_raw(&path, &|| false).unwrap();
         assert_eq!(image.size, 0);
         assert_eq!(
             image.sha256,

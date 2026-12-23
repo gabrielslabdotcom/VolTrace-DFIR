@@ -1,10 +1,10 @@
 import type { ReactNode } from "react";
 import type {
-  AccountRow, ClipboardRow, ConnectionRow, FileRow, FindingRow, Flag, LdrModuleRow, ModuleRow, PersistenceRow,
-  ProcessLink, ProcessRow, Snapshot, TimelineRow, WindowRow,
+  AccountRow, ClipboardRow, ConnectionRow, DetectionRow, FileRow, FindingRow, Flag, LdrModuleRow, ModuleRow, OwnerRow, PersistenceRow,
+  ProcessLink, ProcessRow, Snapshot, TimelineRow, ViewExport, WindowRow,
 } from "../api";
 import type { Cell, Column, Entry } from "../components/DataTable";
-import { FlagChip, type Fact } from "../components/ui";
+import { FlagChip, sentence, type Fact } from "../components/ui";
 import type { ViewId } from "../lib/catalog";
 import {
   clipboardRaw, clipboardShown, consoleBlocks, hashdumpLine, lsaDecoded, type ConsoleBlock,
@@ -22,8 +22,10 @@ export type TableSpec<T> = {
   rows: (snap: Snapshot) => T[];
   key?: (row: T) => string | null;
   rowId?: (row: T) => number | null;
-  /** Extra text the filter should match. */
-  search?: (row: T) => Cell[];
+  /** Known values with no column. They can be searched, and are saved to CSV. */
+  extra?: [label: string, value: (row: T) => Cell][];
+  /** The plugin result a row came from, when there are several. */
+  dataset?: (row: T) => string | null;
   /** The first facet is the default. */
   facets?: Facet<T>[];
   sort?: { key: string; down: boolean };
@@ -48,7 +50,7 @@ const topFlag = (flags: Flag[]) => {
     </span>
   );
 };
-const flagText = (flags: Flag[]) => flags.map((flag) => flag.label).join(", ");
+const flagText = (flags: Flag[]) => flags.map((flag) => sentence(flag.label)).join(", ");
 export const suspicious = (flags: Flag[]) => flags.some((flag) => flag.severity !== "info");
 const everything = { id: "all", label: "All", test: () => true };
 const source = (value: string | null) =>
@@ -58,10 +60,20 @@ function pid<T extends { pid: number | null }>(): Column<T> {
   return { key: "pid", label: "PID", width: "72px", value: (row) => row.pid, mono: true, numeric: true };
 }
 
+/** The table shows whole seconds. A saved file keeps the recorded time. */
+const when = <T,>(key: string, label: string, get: (row: T) => string | null): Column<T> =>
+  ({ key, label, width: "158px", value: (row) => time(get(row)), export: get, mono: true });
+
+const account = (owner: OwnerRow | null | undefined) => owner && (owner.name ?? owner.sid);
+
 const processes: TableSpec<ProcessRow> = {
-  view: "processes", datasets: ["processes", "psxview", "cmdline"], raw: "processes",
+  view: "processes", datasets: ["processes", "psxview", "cmdline", "owners"], raw: "processes",
   rows: (snap) => snap.processes, key: (row) => row.observationId, rowId: (row) => row.rowId, flags: (row) => row.flags,
-  search: (row) => [row.commandLine, row.exePath, ...row.flags.map((flag) => flag.label)],
+  dataset: (row) => (row.hidden ? "psxview" : "processes"),
+  extra: [
+    ["Program", (row) => row.exePath], ["Account SID", (row) => row.owner?.sid], ["Integrity", (row) => row.owner?.integrity],
+    ["SHA-1 in Amcache for this path", (row) => row.amcacheSha1], ["Session", (row) => row.session], ["Offset", (row) => row.offset],
+  ],
   facets: [
     everything,
     { id: "flagged", label: "Flagged", test: (row) => suspicious(row.flags) },
@@ -72,10 +84,11 @@ const processes: TableSpec<ProcessRow> = {
     { key: "name", label: "Name", width: "minmax(170px, 1.2fr)", value: (row) => row.name ?? "(no name)" },
     pid(),
     { key: "ppid", label: "Parent", width: "72px", value: (row) => row.ppid, mono: true, numeric: true },
-    { key: "score", label: "Flags", width: "172px", value: (row) => row.score, descending: true, render: (row) => topFlag(row.flags) },
-    { key: "command", label: "Command line", width: "minmax(220px, 3fr)", value: (row) => readableCommand(row.commandLine), mono: true },
-    { key: "started", label: "Started (UTC)", width: "158px", value: (row) => time(row.createTime), mono: true },
-    { key: "exited", label: "Exited (UTC)", width: "158px", value: (row) => time(row.exitTime), mono: true },
+    { key: "score", label: "Flags", width: "172px", value: (row) => row.score, export: (row) => flagText(row.flags), descending: true, render: (row) => topFlag(row.flags) },
+    { key: "command", label: "Command line", width: "minmax(220px, 3fr)", value: (row) => readableCommand(row.commandLine), export: (row) => row.commandLine, mono: true },
+    { key: "owner", label: "Runs as", width: "minmax(110px, 0.8fr)", value: (row) => account(row.owner) },
+    when("started", "Started (UTC)", (row) => row.createTime),
+    when("exited", "Exited (UTC)", (row) => row.exitTime),
   ],
   title: (row) => row.name ?? "(no name)",
   summary: (row) => `${row.name ?? "(no name)"} (${row.pid ?? "?"})`,
@@ -85,6 +98,8 @@ const processes: TableSpec<ProcessRow> = {
     ["Program", row.exePath, "mono"],
     ["Command line", readableCommand(row.commandLine) || (row.exitTime ? "Gone. The process had exited." : "Not in memory"),
       readableCommand(row.commandLine) ? "mono" : undefined],
+    ["Runs as", account(row.owner)], ["Account SID", row.owner?.name ? row.owner.sid : null, "mono"], ["Integrity", row.owner?.integrity],
+    ["SHA-1 in Amcache for this path", row.amcacheSha1, "mono"],
     ["Session", row.session, "mono"], ["Threads", row.threads, "mono"], ["Handles", row.handles, "mono"],
     ["32-bit on 64-bit", yesNo(row.wow64)], ["Offset", row.offset, "mono"],
   ],
@@ -97,6 +112,7 @@ const SCOPES: Record<string, string> = {
 const network: TableSpec<ConnectionRow> = {
   view: "network", datasets: ["network"], raw: "connections",
   rows: (snap) => snap.connections, key: (row) => row.observationId, rowId: (row) => row.rowId, link: (row) => row.link,
+  extra: [["Offset", (row) => row.offset]],
   facets: [
     everything,
     { id: "public", label: "Public address", test: (row) => row.scope === "public" },
@@ -111,7 +127,7 @@ const network: TableSpec<ConnectionRow> = {
     { key: "remote", label: "Remote", width: "minmax(170px, 1.3fr)", value: (row) => endpoint(row.foreignAddr, row.foreignPort), mono: true },
     { key: "state", label: "State", width: "116px", value: (row) => row.state },
     { key: "scope", label: "Remote end", width: "126px", value: (row) => SCOPES[row.scope ?? ""] ?? "" },
-    { key: "created", label: "Created (UTC)", width: "158px", value: (row) => time(row.created), mono: true },
+    when("created", "Created (UTC)", (row) => row.created),
   ],
   title: (row) => endpoint(row.foreignAddr, row.foreignPort) || endpoint(row.localAddr, row.localPort),
   summary: (row) => row.scope === "listening"
@@ -128,6 +144,7 @@ const injections: TableSpec<FindingRow> = {
   view: "injections", datasets: ["injections"], raw: "findings",
   rows: (snap) => snap.findings, key: (row) => row.observationId, rowId: (row) => row.rowId,
   link: (row) => row.link, flags: (row) => row.flags,
+  extra: [["Tag", (row) => row.tag], ["Notes", (row) => row.notes], ["First bytes", (row) => row.preview], ["Disassembly", (row) => row.disasm]],
   columns: [
     { key: "process", label: "Process", width: "minmax(140px, 1fr)", value: (row) => row.process },
     pid(),
@@ -150,6 +167,38 @@ const injections: TableSpec<FindingRow> = {
   ),
 };
 
+const TAMPERING: Record<string, string> = {
+  masquerade: "Disguised program", ghosting: "Deleted program file", hollowing: "Replaced program", threads: "Suspicious thread",
+  etwpatch: "Tampered logging", svcdiff: "Hidden service", drivermodule: "Hidden driver",
+};
+
+const tampering: TableSpec<DetectionRow> = {
+  view: "tampering", datasets: Object.keys(TAMPERING), raw: "detections",
+  rows: (snap) => snap.detections, key: (row) => row.observationId, rowId: (row) => row.rowId,
+  link: (row) => row.link, flags: (row) => row.flags,
+  dataset: (row) => row.kind,
+  facets: [
+    everything,
+    { id: "process", label: "Processes", test: (row) => !["svcdiff", "drivermodule"].includes(row.kind) },
+    { id: "system", label: "Services and drivers", test: (row) => ["svcdiff", "drivermodule"].includes(row.kind) },
+  ],
+  columns: [
+    { key: "kind", label: "Type", width: "158px", value: (row) => TAMPERING[row.kind] ?? row.kind },
+    { key: "name", label: "Name", width: "minmax(130px, 1fr)", value: (row) => row.name },
+    pid(),
+    { key: "flags", label: "Flags", width: "130px", value: (row) => flagText(row.flags) || "Known to be normal", render: (row) => topFlag(row.flags) || "Known normal" },
+    { key: "detail", label: "What was found", width: "minmax(260px, 3fr)", value: (row) => row.detail },
+    { key: "path", label: "File", width: "minmax(200px, 2fr)", value: (row) => row.path, mono: true },
+    { key: "address", label: "Address", width: "150px", value: (row) => row.address, mono: true },
+  ],
+  title: (row) => row.name ?? "(no name)",
+  summary: (row) => `${TAMPERING[row.kind] ?? row.kind}: ${row.detail ?? row.path ?? ""}`,
+  facts: (row) => [
+    ["Type", TAMPERING[row.kind] ?? row.kind], ["Name", row.name], ["PID", row.pid, "mono"], ["What was found", row.detail],
+    [row.kind === "masquerade" ? "Program Windows started" : "File", row.path, "mono"], ["Address", row.address, "mono"],
+  ],
+};
+
 const loader: TableSpec<LdrModuleRow> = {
   view: "loader", datasets: ["ldrmodules"], raw: "ldr_modules",
   rows: (snap) => snap.ldrModules, key: (row) => row.observationId, rowId: (row) => row.rowId,
@@ -165,7 +214,7 @@ const loader: TableSpec<LdrModuleRow> = {
     { key: "flags", label: "Flags", width: "110px", value: (row) => flagText(row.flags), render: (row) => topFlag(row.flags) },
     { key: "base", label: "Base", width: "150px", value: (row) => row.base, mono: true },
   ],
-  title: (row) => (row.mappedPath ? fileName(row.mappedPath) : "Module with no file"),
+  title: (row) => (row.mappedPath ? fileName(row.mappedPath) : `Module with no file at ${row.base ?? "?"}`),
   summary: (row) => row.mappedPath ?? `No file at ${row.base ?? "?"}`,
   facts: (row) => [
     ["Process", row.process], ["PID", row.pid, "mono"], ["Mapped file", row.mappedPath ?? "None", "mono"], ["Base", row.base, "mono"],
@@ -175,6 +224,7 @@ const loader: TableSpec<LdrModuleRow> = {
 
 const modules: TableSpec<ModuleRow> = {
   view: "modules", datasets: ["modules"], raw: "modules", rows: (snap) => snap.modules, rowId: (row) => row.rowId,
+  extra: [["Loaded (UTC)", (row) => row.loadTime], ["Offset", (row) => row.offset]],
   columns: [
     { key: "name", label: "Name", width: "minmax(150px, 1fr)", value: (row) => row.name },
     { key: "base", label: "Base", width: "170px", value: (row) => row.base, mono: true },
@@ -189,8 +239,10 @@ const modules: TableSpec<ModuleRow> = {
 };
 
 const KINDS: Record<string, string> = {
-  service: "Service", task: "Scheduled task", run: "Run key", userassist: "UserAssist", shimcache: "Shimcache", shellbag: "Shellbag",
+  service: "Service", task: "Scheduled task", run: "Run key", userassist: "UserAssist", shimcache: "Shimcache", amcache: "Amcache", shellbag: "Shellbag",
 };
+
+const SOURCES: Record<string, string> = { service: "services", task: "tasks", run: "runkeys", shellbag: "shellbags" };
 
 function autostart(view: ViewId, datasets: string[], kinds: string[]): TableSpec<PersistenceRow> {
   const many = kinds.length > 1;
@@ -198,6 +250,8 @@ function autostart(view: ViewId, datasets: string[], kinds: string[]): TableSpec
     view, datasets, raw: "persistence",
     rows: (snap) => snap.persistence.filter((row) => kinds.includes(row.kind)),
     key: (row) => row.observationId, rowId: (row) => row.rowId, link: (row) => row.link,
+    dataset: (row) => SOURCES[row.kind] ?? row.kind,
+    extra: [["PID", (row) => row.pid], ["SHA-1", (row) => row.sha1], ["SHA-1 in Amcache for this path", (row) => row.amcacheSha1]],
     facets: many
       ? [everything, ...kinds.map((kind) => ({ id: kind, label: KINDS[kind], test: (row: PersistenceRow) => row.kind === kind }))]
       : undefined,
@@ -206,7 +260,7 @@ function autostart(view: ViewId, datasets: string[], kinds: string[]): TableSpec
       { key: "name", label: "Name", width: "minmax(150px, 1.2fr)", value: (row) => row.name },
       { key: "path", label: "Path", width: "minmax(220px, 2.4fr)", value: (row) => row.path, mono: true },
       { key: "detail", label: "Detail", width: "minmax(170px, 1.6fr)", value: (row) => row.detail },
-      { key: "at", label: "Time (UTC)", width: "158px", value: (row) => time(row.at), mono: true, descending: true },
+      { ...when<PersistenceRow>("at", "Time (UTC)", (row) => row.at), descending: true },
       { key: "meaning", label: "What the time means", width: "150px", value: (row) => (row.at ? row.atMeaning : null) },
     ],
     title: (row) => row.name ?? row.path ?? "(no name)",
@@ -214,7 +268,9 @@ function autostart(view: ViewId, datasets: string[], kinds: string[]): TableSpec
     facts: (row) => [
       ["Type", KINDS[row.kind] ?? row.kind], ["Path", row.path, "mono"], ["Detail", row.detail], ["PID", row.pid, "mono"],
       ["Time (UTC)", time(row.at), "mono"], ["What the time means", row.at ? row.atMeaning ?? "Not recorded" : null],
+      ["SHA-1", row.sha1, "mono"], ["SHA-1 in Amcache for this path", row.amcacheSha1, "mono"],
     ],
+    body: (row) => row.kind === "amcache" && <p className="hint">Amcache shows that the file was present. It does not prove that it ran.</p>,
   };
 }
 
@@ -225,9 +281,8 @@ const consoles: TableSpec<ConsoleBlock> = {
     { key: "process", label: "Process", width: "minmax(140px, 1fr)", value: ({ first }) => first.process },
     { ...pid<ConsoleBlock["first"]>(), value: ({ first }: ConsoleBlock) => first.pid } as Column<ConsoleBlock>,
     { key: "lines", label: "Lines", width: "76px", value: ({ text }) => text.split("\n").length, numeric: true, mono: true, descending: true },
-    { key: "text", label: "Text", width: "minmax(320px, 5fr)", value: ({ text }) => text.replace(/\s+/g, " ").slice(0, 400), mono: true },
+    { key: "text", label: "Text", width: "minmax(320px, 5fr)", value: ({ text }) => text.replace(/\s+/g, " ").slice(0, 400), export: ({ text }) => text, mono: true },
   ],
-  search: ({ text }) => [text],
   title: ({ first }) => first.process ?? "Console", summary: ({ text }) => text.replace(/\s+/g, " ").slice(0, 160),
   facts: ({ first }) => [["Process", first.process], ["PID", first.pid, "mono"]],
   body: ({ text }) => <><h4>Text</h4><pre>{text}</pre></>,
@@ -258,6 +313,7 @@ const files: TableSpec<FileRow> = {
 
 const clipboard: TableSpec<ClipboardRow> = {
   view: "clipboard", datasets: ["clipboard"], rows: (snap) => snap.clipboard,
+  extra: [["As stored", clipboardRaw]],
   columns: [
     { key: "text", label: "Text", width: "minmax(320px, 4fr)", value: clipboardShown },
     { key: "format", label: "Format", width: "180px", value: (row) => row.format },
@@ -271,7 +327,8 @@ const clipboard: TableSpec<ClipboardRow> = {
 const ACCOUNTS: Record<string, string> = { sam: "SAM hash", lsa: "LSA secret", cached: "Cached domain hash" };
 
 const accounts: TableSpec<AccountRow> = {
-  view: "accounts", datasets: ["sam", "lsa", "cached"], rows: (snap) => snap.accounts,
+  view: "accounts", datasets: ["sam", "lsa", "cached"], rows: (snap) => snap.accounts, dataset: (row) => row.kind,
+  extra: [["As stored", (row) => (lsaDecoded(row) ? row.value : null)], ["Hash line", hashdumpLine]],
   columns: [
     { key: "kind", label: "Type", width: "150px", value: (row) => ACCOUNTS[row.kind] ?? row.kind },
     { key: "name", label: "Name", width: "minmax(160px, 1fr)", value: (row) => row.name },
@@ -286,7 +343,9 @@ const accounts: TableSpec<AccountRow> = {
 };
 
 const timeline: TableSpec<TimelineRow> = {
-  view: "timeline", datasets: ["timeliner"], rows: (snap) => snap.timeline,
+  // Events come from many plugins, so no single run can be named.
+  view: "timeline", datasets: ["timeliner"], rows: (snap) => snap.timeline, dataset: () => null,
+  extra: [["As recorded", (row) => (row.at !== row.sortAt ? row.at : null)]],
   link: (row) => (row.processId ? { id: row.processId, confidence: "direct" } : null),
   facets: [
     { id: "dated", label: "With a time", test: (row) => row.sortAt != null },
@@ -295,7 +354,7 @@ const timeline: TableSpec<TimelineRow> = {
   ],
   sort: { key: "at", down: true },
   columns: [
-    { key: "at", label: "Time (UTC)", width: "158px", value: (row) => time(row.sortAt), mono: true, descending: true },
+    { ...when<TimelineRow>("at", "Time (UTC)", (row) => row.sortAt), descending: true },
     { key: "meaning", label: "What happened", width: "170px", value: (row) => row.meaning },
     { key: "summary", label: "Event", width: "minmax(300px, 4fr)", value: (row) => row.summary },
     pid(),
@@ -314,9 +373,9 @@ const timeline: TableSpec<TimelineRow> = {
 export type AnySpec = TableSpec<any>;
 
 export const TABLES: AnySpec[] = [
-  processes, network, injections, loader, modules, files, consoles, windows,
+  processes, network, injections, tampering, loader, modules, files, consoles, windows,
   autostart("persistence", ["services", "tasks", "runkeys"], ["service", "task", "run"]),
-  autostart("history", ["userassist", "shimcache"], ["userassist", "shimcache"]),
+  autostart("history", ["userassist", "shimcache", "amcache"], ["userassist", "shimcache", "amcache"]),
   autostart("shellbags", ["shellbags"], ["shellbag"]),
   clipboard, accounts, timeline,
 ];
@@ -332,6 +391,20 @@ export function entriesOf<T>(spec: TableSpec<T>, snap: Snapshot): Entry<T>[] {
     seen.set(base, copies + 1);
     return { id: copies ? `${base}#${copies}` : base, row };
   });
+}
+
+/** Rows as they are on screen, plus the values the table has no room for. */
+export function viewRows(spec: AnySpec, entries: Entry<unknown>[]): Pick<ViewExport, "header" | "rows"> {
+  const extra = spec.extra ?? [];
+  return {
+    header: [...spec.columns.map((column) => column.label), ...extra.map(([label]) => label)],
+    rows: entries.map(({ row }) => ({
+      cells: [...spec.columns.map((column) => (column.export ?? column.value)(row) ?? null), ...extra.map(([, value]) => value(row) ?? null)],
+      dataset: spec.dataset ? spec.dataset(row) : spec.datasets[0],
+      evidenceId: spec.key?.(row) ?? null,
+      link: spec.link?.(row) ?? null,
+    })),
+  };
 }
 
 export type Place = { view: ViewId; id: string };

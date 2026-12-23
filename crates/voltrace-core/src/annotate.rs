@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use crate::case::Snapshot;
+use crate::case::{OwnerRow, PersistenceRow, Snapshot};
 use crate::evidence;
 use crate::link::{Match, ProcessIndex, ProcessLink};
 use crate::rules::{self, Flag, ProcessEvidence};
@@ -35,6 +35,8 @@ pub fn annotate(snap: &mut Snapshot) {
     let mut findings: HashMap<usize, Vec<usize>> = HashMap::new();
     let mut loader: HashMap<usize, Vec<Flag>> = HashMap::new();
     let mut connections: HashMap<usize, Vec<String>> = HashMap::new();
+    let mut detections: HashMap<usize, Vec<Flag>> = HashMap::new();
+    let mut owners: HashMap<usize, OwnerRow> = HashMap::new();
 
     for row in &mut snap.command_lines {
         row.raw_json = None;
@@ -55,12 +57,12 @@ pub fn annotate(snap: &mut Snapshot) {
             row.link = Some(found);
         }
     }
-    let unreadable = rules::unreadable_wow64_lists(&snap.ldr_modules);
+    let unreadable = rules::unreadable_module_lists(&snap.ldr_modules);
     for row in &mut snap.ldr_modules {
         row.raw_json = None;
         row.observation_id = Some(evidence::loader_id(&image, row));
-        let wow64 = row.pid.is_some_and(|pid| unreadable.contains(&pid));
-        row.flags = rules::loader_flag(row, wow64).into_iter().collect();
+        let unknown = row.pid.is_some_and(|pid| unreadable.contains(&pid));
+        row.flags = rules::loader_flag(row, unknown).into_iter().collect();
         if let Some((process, found)) = link(row.pid, row.process.as_deref(), None) {
             loader.entry(process).or_default().extend(row.flags.iter().cloned());
             row.link = Some(found);
@@ -76,10 +78,39 @@ pub fn annotate(snap: &mut Snapshot) {
             row.link = Some(found);
         }
     }
+    for row in &mut snap.detections {
+        row.raw_json = None;
+        row.observation_id = Some(evidence::detection_id(&image, row));
+        row.flags = rules::detection_flag(row).into_iter().collect();
+        // A shared host such as svchost.exe is not to blame for a hidden service.
+        if matches!(row.kind.as_str(), "svcdiff" | "drivermodule") {
+            continue;
+        }
+        if let Some((process, found)) = link(row.pid, row.name.as_deref(), None) {
+            detections.entry(process).or_default().extend(row.flags.iter().cloned());
+            row.link = Some(found);
+        }
+    }
+    for row in snap.owners.drain(..) {
+        // An uncertain match must not put a process under the wrong account.
+        if let Some((process, found)) = link(row.pid, row.process.as_deref(), None) {
+            if found.confidence == "direct" {
+                owners.insert(process, row);
+            }
+        }
+    }
+    let hashes = amcache_hashes(&snap.persistence);
+    let hash_of = |command: Option<&str>| {
+        let path = rules::normalize_path(&rules::executable_path(command?)?);
+        hashes.get(&path).cloned().flatten()
+    };
     for (position, row) in snap.persistence.iter_mut().enumerate() {
         row.raw_json = None;
         row.observation_id = Some(evidence::persistence_id(&image, row, position));
         row.link = link(row.pid, None, None).map(|(_, found)| found);
+        if row.kind != "amcache" {
+            row.amcache_sha1 = hash_of(row.path.as_deref());
+        }
     }
     for (position, row) in snap.console_text.iter_mut().enumerate() {
         row.observation_id = Some(evidence::console_id(&image, row, position));
@@ -119,10 +150,31 @@ pub fn annotate(snap: &mut Snapshot) {
                 .unwrap_or_default(),
             loader: loader.get(&position).map(|flags| flags.iter().collect()).unwrap_or_default(),
             connections: scopes.iter().map(String::as_str).collect(),
+            detections: detections.remove(&position).unwrap_or_default(),
         };
+        row.owner = owners.remove(&position);
+        row.amcache_sha1 = hash_of(row.command_line.as_deref());
         row.flags = rules::process_flags(row, &evidence, &repeats);
         row.score = rules::score(&row.flags);
         row.parent_id = parents[position].map(|parent| ids[parent].clone());
         row.observation_id = Some(ids[position].clone());
     }
+}
+
+/// Hashes by file path. A path with several hashes gets none, because there is
+/// no telling which file was there.
+fn amcache_hashes(rows: &[PersistenceRow]) -> HashMap<String, Option<String>> {
+    let mut hashes: HashMap<String, Option<String>> = HashMap::new();
+    for row in rows.iter().filter(|row| row.kind == "amcache") {
+        let (Some(path), Some(sha1)) = (row.path.as_deref(), row.sha1.as_ref()) else { continue };
+        hashes
+            .entry(rules::normalize_path(path))
+            .and_modify(|known| {
+                if known.as_ref() != Some(sha1) {
+                    *known = None;
+                }
+            })
+            .or_insert_with(|| Some(sha1.clone()));
+    }
+    hashes
 }

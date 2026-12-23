@@ -98,6 +98,7 @@ pub fn resolve_evidence(case: &Case, evidence_id: &str) -> Result<EvidenceRecord
         "process" => Some("processes".into()),
         "injection" => Some("injections".into()),
         "loader" => Some("loader".into()),
+        "detection" => Some("tampering".into()),
         "connection" => Some("network".into()),
         "persistence" => Some("persistence".into()),
         "console" => Some("consoles".into()),
@@ -146,6 +147,7 @@ pub fn resolve_evidence(case: &Case, evidence_id: &str) -> Result<EvidenceRecord
         "process" => vec!["pid".into(), "name".into(), "offset".into(), "createTime".into()],
         "injection" => vec!["pid".into(), "startVpn".into(), "endVpn".into(), "protection".into()],
         "loader" => vec!["pid".into(), "base".into(), "mappedPath".into(), "inLoad".into(), "inMem".into()],
+        "detection" => vec!["finding".into(), "pid".into(), "name".into(), "address".into(), "path".into()],
         "connection" => vec!["proto".into(), "localAddr".into(), "foreignAddr".into(), "pid".into()],
         _ => Vec::new(),
     };

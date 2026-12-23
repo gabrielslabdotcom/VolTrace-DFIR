@@ -1,13 +1,13 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { api, type AiProviderConfig, type JobRecord, type Snapshot } from "../api";
+import { api, type AiProviderConfig, type JobRecord, type Snapshot, type VolatilityCheck } from "../api";
 import { Choice, Dialog } from "../components/ui";
 import { DATASETS, JOBS, VOL2_PROFILES, combinedStatus, jobLabel, vol2Blocked } from "../lib/catalog";
 import { ago, count, duration, message } from "../lib/format";
 import { leavesComputer } from "../views/Report";
 
 const RESULT: Record<string, string> = {
-  running: "Running", failed: "Failed last time", interrupted: "Interrupted", outdated: "Read by an older version", empty: "None found", not_run: "Not run",
+  running: "Running", failed: "Failed last time", interrupted: "Interrupted", stopped: "Stopped", unsupported: "Not supported", partly: "Partly checked", outdated: "Read by an older version", empty: "None found", not_run: "Not run",
 };
 
 export function RunDialog({ snap, initial, volatility2, onRun, onClose }: {
@@ -16,7 +16,7 @@ export function RunDialog({ snap, initial, volatility2, onRun, onClose }: {
   const blocked = vol2Blocked(snap, volatility2);
   const results = (id: string) => snap.coverage.filter((item) => DATASETS[item.key]?.job === id || (id === "connscan" && item.key === "network"));
   const [chosen, setChosen] = useState(() => new Set(
-    initial.length ? initial : JOBS.filter((job) => !job.vol2 && combinedStatus(results(job.id)) !== "found" && combinedStatus(results(job.id)) !== "empty").map((job) => job.id)));
+    initial.length ? initial : JOBS.filter((job) => !job.vol2 && !job.slow && !job.secret && (["failed", "interrupted", "stopped", "outdated"].includes(combinedStatus(results(job.id))) || results(job.id).some((item) => item.status === "not_run"))).map((job) => job.id)));
   const ready = JOBS.filter((job) => chosen.has(job.id) && !(job.vol2 && blocked)).map((job) => job.id);
   const group = (vol2: boolean) => JOBS.filter((job) => Boolean(job.vol2) === vol2).map((job) => {
     const items = results(job.id);
@@ -33,7 +33,7 @@ export function RunDialog({ snap, initial, volatility2, onRun, onClose }: {
             return next;
           })}
         />
-        <span><strong>{job.label}</strong><small>{job.about}</small></span>
+        <span><strong>{job.label}</strong><small>{job.about}{job.slow && ". Takes several minutes"}{job.secret && ". Stores credentials in the case"}</small></span>
         <span className="result" data-status={status}>{RESULT[status] ?? count(total, "row")}</span>
       </label>
     );
@@ -66,12 +66,23 @@ export function ReplaceDialog({ path, onReplace, onClose }: { path: string; onRe
   );
 }
 
-export function ActivityDialog({ jobs, onClose }: { jobs: JobRecord[]; onClose: () => void }) {
+const JOB_STATUS: Record<string, string> = { succeeded: "Finished", unsupported: "Not supported" };
+
+export function ActivityDialog({ jobs, running, onStop, onClose }: {
+  jobs: JobRecord[]; running: JobRecord | null; onStop: () => void; onClose: () => void;
+}) {
+  const [stopping, setStopping] = useState(false);
   const [failedOnly, setFailedOnly] = useState(false);
   const bad = (job: JobRecord) => job.status === "failed" || job.status === "interrupted";
   const list = [...jobs].reverse().filter((job) => !failedOnly || bad(job));
   return (
     <Dialog title="Activity" onClose={onClose} wide>
+      {running && (
+        <div className="stop-row">
+          <p>{jobLabel(running.kind)} is running. Stopping keeps results that are already stored and skips the plugins still waiting.</p>
+          <button type="button" className="danger" disabled={stopping} onClick={() => { setStopping(true); onStop(); }}>{stopping ? "Stopping" : "Stop"}</button>
+        </div>
+      )}
       <Choice
         label="Show" value={failedOnly ? "failed" : "all"} onChange={(id) => setFailedOnly(id === "failed")}
         options={[{ id: "all", label: "All", count: jobs.length }, { id: "failed", label: "Failed", count: jobs.filter(bad).length }]}
@@ -81,7 +92,7 @@ export function ActivityDialog({ jobs, onClose }: { jobs: JobRecord[]; onClose: 
         <details key={job.id} className="activity" open={at === 0}>
           <summary data-status={job.status === "succeeded" ? "found" : job.status}>
             <i aria-hidden="true" /><strong>{jobLabel(job.kind)}</strong>
-            <span>{job.status === "succeeded" ? "Finished" : job.status.charAt(0).toUpperCase() + job.status.slice(1)}</span>
+            <span>{JOB_STATUS[job.status] ?? job.status.charAt(0).toUpperCase() + job.status.slice(1)}</span>
             <span>{ago(job.startedAt)}</span><span>{duration(job.elapsedMs)}</span>
           </summary>
           {job.command && <pre>{job.command}</pre>}
@@ -89,6 +100,26 @@ export function ActivityDialog({ jobs, onClose }: { jobs: JobRecord[]; onClose: 
         </details>
       ))}
     </Dialog>
+  );
+}
+
+/** Lists only what is missing, so a complete install takes one line. */
+function FeatureCheck({ executable }: { executable: string }) {
+  const [result, setResult] = useState<VolatilityCheck | string | null>(null);
+  useEffect(() => {
+    let current = true;
+    setResult(null);
+    api.checkVolatility().then((found) => current && setResult(found), (error) => current && setResult(message(error)));
+    return () => { current = false; };
+  }, [executable]);
+  if (result == null) return <p className="hint" role="status">Checking which features it has</p>;
+  if (typeof result === "string") return <p className="caution" role="status">{result}</p>;
+  const missing = result.features.filter((feature) => !feature.available);
+  return (
+    <div className="features" role="status">
+      <p>{result.version}. {missing.length ? `${result.features.length - missing.length} of ${result.features.length} features available.` : "All features available."}</p>
+      {missing.length > 0 && <dl>{missing.map((feature) => <div key={feature.label}><dt>{feature.label}</dt><dd>{feature.note}</dd></div>)}</dl>}
+    </div>
   );
 }
 
@@ -141,10 +172,11 @@ export function SettingsDialog({ dir, snap, volatility, volatility2, config, has
         <legend>Volatility 3</legend>
         <p className="mono path">{volatility ?? "Not set"}</p>
         <button type="button" onClick={() => choose(api.setVolatilityPath)}>Choose executable</button>
+        {volatility && <FeatureCheck executable={volatility} />}
       </fieldset>
       <fieldset>
         <legend>Volatility 2 (optional)</legend>
-        <p className="hint">Needed for clipboard, shellbags, account hashes and Windows XP connections.</p>
+        <p className="hint">Needed for clipboard, shellbags and Windows XP connections. For files, window titles, account hashes and the timeline, it is used only when Volatility 3 cannot read the image.</p>
         <p className="mono path">{volatility2 ?? "Not set"}</p>
         <button type="button" onClick={() => choose(api.setVolatility2Path)}>Choose executable</button>
         {dir && (
@@ -155,7 +187,7 @@ export function SettingsDialog({ dir, snap, volatility, volatility2, config, has
             <datalist id="profiles">{VOL2_PROFILES.map((name) => <option key={name} value={name} />)}</datalist>
             <div className="actions">
               <button type="button" disabled={!profile.trim() || profile.trim() === snap?.vol2Profile} onClick={() => saveProfile(profile.trim())}>Save profile</button>
-              <button type="button" disabled={busy || !snap?.image || (snap.image.transport !== "ssh" && !volatility2)} onClick={onSuggest}>Suggest a profile</button>
+              <button type="button" disabled={busy || !snap?.image || !volatility2} onClick={onSuggest}>Suggest a profile</button>
               {suggestedProfiles(snap).map((name) => <button key={name} type="button" className="link" onClick={() => saveProfile(name)}>Use {name}</button>)}
             </div>
           </>

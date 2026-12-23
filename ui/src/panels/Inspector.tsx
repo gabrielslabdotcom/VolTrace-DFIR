@@ -57,7 +57,7 @@ function ProcessCard({ link, index, onOpen }: { link: ProcessLink | null; index:
   );
 }
 
-const GROUPS = ["network", "injections", "loader", "persistence", "history", "consoles", "windows"] as const;
+const GROUPS = ["network", "injections", "tampering", "loader", "persistence", "history", "consoles", "windows"] as const;
 
 function ProcessSections({ dir, snap, index, id, row, onOpen, onLoadRanges, busy, revision }: {
   dir: string; snap: Snapshot; index: EvidenceIndex; id: string; row: ProcessRow;

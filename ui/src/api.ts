@@ -8,7 +8,10 @@ export type Flag = { label: string; severity: Severity; reason: string; weight: 
 /** The process a row belongs to. "candidate" means the match is uncertain. */
 export type ProcessLink = { id: string; confidence: "direct" | "candidate"; note?: string | null };
 
-export type CoverageStatus = "not_run" | "running" | "found" | "empty" | "failed" | "interrupted";
+export type CoverageStatus = "not_run" | "running" | "found" | "empty" | "failed" | "interrupted" | "stopped" | "unsupported";
+
+/** What the chosen Volatility 3 can do. */
+export type VolatilityCheck = { version: string; features: { label: string; available: boolean; note: string | null }[] };
 
 export type Coverage = {
   key: string;
@@ -21,6 +24,19 @@ export type Coverage = {
   runId: number | null;
   lastRunAt: string | null;
   elapsedMs: number | null;
+};
+
+export type MemoryHit = { pid: number | null; process: string | null; title: string; detail: string; link: ProcessLink | null };
+type Hits = { total: number; rows: MemoryHit[] };
+export type MemoryHits = { dlls: Hits; ranges: Hits };
+
+/** A table as it is on screen, ready to save. */
+export type ViewExport = {
+  view: string;
+  filter: string;
+  revision: string;
+  header: string[];
+  rows: { cells: (string | number | null)[]; dataset: string | null; evidenceId: string | null; link: ProcessLink | null }[];
 };
 
 export type TraceState = { state: "missing" | "current" | "stale"; newerRuns: number; reason: string | null };
@@ -76,7 +92,13 @@ export type ProcessRow = {
   commandLine: string | null;
   exePath: string | null;
   parentId: string | null;
+  owner: OwnerRow | null;
+  /** Amcache's hash for a file at the same path. */
+  amcacheSha1: string | null;
 };
+
+/** The account a process runs as. */
+export type OwnerRow = { sid: string; name: string | null; integrity: string | null };
 
 export type ConnectionRow = {
   proto: string | null;
@@ -171,6 +193,9 @@ export type PersistenceRow = {
   source: string | null;
   rawJson: string | null;
   atMeaning: string | null;
+  /** Set for Amcache rows only. */
+  sha1: string | null;
+  amcacheSha1: string | null;
   observationId: string | null;
   rowId: number | null;
   link: ProcessLink | null;
@@ -233,6 +258,22 @@ export type LdrModuleRow = {
   flags: Flag[];
 };
 
+export type DetectionRow = {
+  kind: string;
+  finding: string;
+  pid: number | null;
+  name: string | null;
+  address: string | null;
+  path: string | null;
+  detail: string | null;
+  source: string | null;
+  rawJson: string | null;
+  observationId: string | null;
+  rowId: number | null;
+  link: ProcessLink | null;
+  flags: Flag[];
+};
+
 export type VadRow = {
   pid: number | null;
   process: string | null;
@@ -267,6 +308,7 @@ export type Snapshot = {
   files: FileRow[];
   windows: WindowRow[];
   ldrModules: LdrModuleRow[];
+  detections: DetectionRow[];
   hiddenScan: string | null;
   vol2Profile: string | null;
   coverage: Coverage[];
@@ -526,6 +568,7 @@ export const api = {
   status: (dir: string) => invoke<CaseStatus>("case_status", { dir }),
   dismissError: (dir: string) => invoke<void>("dismiss_error", { dir }),
   rawRow: (dir: string, dataset: string, rowId: number) => invoke<string | null>("raw_row", { dir, dataset, rowId }),
+  stopJob: (dir: string) => invoke<boolean>("stop_job", { dir }),
   reprocess: (dir: string) => invoke<void>("begin_reprocess", { dir }),
   ingestLocal: (dir: string, dump: string, replace: boolean) =>
     invoke<void>("begin_ingest_local", { dir, dump, replace }),
@@ -539,12 +582,15 @@ export const api = {
   getLatestNarrative: (dir: string) => invoke<AiNarrative | null>("get_latest_narrative", { dir }),
   processDlls: (dir: string, pid: number) => invoke<DllRow[]>("process_dlls", { dir, pid }),
   processVads: (dir: string, pid: number) => invoke<VadRow[]>("process_vads", { dir, pid }),
+  searchMemory: (dir: string, query: string) => invoke<MemoryHits>("search_memory", { dir, query }),
+  saveView: (dir: string, dest: string, view: ViewExport) => invoke<void>("save_view", { dir, dest, view }),
   launchCase: () => invoke<string | null>("launch_case"),
   volatilityPath: () => invoke<string | null>("volatility_path"),
   setVolatilityPath: (executable: string) => invoke<void>("set_volatility_path", { executable }),
   volatility2Path: () => invoke<string | null>("volatility2_path"),
   setVolatility2Path: (executable: string) => invoke<void>("set_volatility2_path", { executable }),
   setVol2Profile: (dir: string, profile: string) => invoke<void>("set_vol2_profile", { dir, profile }),
+  checkVolatility: () => invoke<VolatilityCheck>("check_volatility"),
   appVersion: () => invoke<string>("get_app_version"),
   buildTraceGraph: (dir: string) => invoke<TraceGraph>("build_trace_graph", { dir }),
   getTraceGraph: (dir: string) => invoke<TraceGraph | null>("get_trace_graph", { dir }),

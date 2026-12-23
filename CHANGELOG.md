@@ -1,5 +1,82 @@
 # Changelog
 
+## 0.6.0 — Volatility 3 first
+
+### Added
+
+- Files, SAM hashes, LSA secrets, cached domain hashes and extra timeline events from Volatility 3. Until now they needed Volatility 2, which has no profile for current Windows versions
+- A feature check in **Settings**, and `voltrace-cli check`: which features the chosen Volatility 3 has, and what is missing, such as `pycryptodome` for account hashes
+- What each Timeliner date means, such as **thread started** or **driver unloaded**
+- **Search all evidence**, at the top of the window: every table, DLLs and memory ranges at once. It also lists what was not searched because no plugin has read it yet
+- **Save CSV** on every table: the rows on screen, in that order, with their evidence IDs, the plugin run they came from, and the image SHA-256
+
+### Changed
+
+- Volatility 2 runs for these only when Volatility 3 does not have the plugin or cannot read this version of Windows. Finding nothing is a result, and does not start Volatility 2
+- The filter on a table also matches values that have no column, such as offsets
+- Account hashes and secrets are not selected for you, because they store credentials in the case
+- Timeliner collects only events that VolTrace does not read elsewhere, so the timeline has no duplicates
+
+### Never reported as "None"
+
+- Account hashes, when the registry data they need is not in the image
+- Window titles, when Volatility 3 returns none at all. Every running desktop has windows
+
+### Volatility 2.28 problem that VolTrace works around
+
+- The normal output of `timeliner` gives every row the dates of the last item. VolTrace reads its body file, which has the right dates
+
+## 0.5.0 — Signs of tampering
+
+### Added
+
+- **Tampering**: replaced programs (`hollowprocesses`), deleted program files (`processghosting`), disguised programs (`pebmasquerade`), suspicious threads (`suspicious_threads`), changed event logging (`etwpatch`), hidden services (`svcdiff`) and hidden drivers (`drivermodule`). Flags appear on the process and in Trace, each with its reason
+- **Amcache** in Program history, with SHA-1. The hash also shows on processes and autostart entries at the same path, unless Amcache has several hashes for it
+- **Runs as**: the account and integrity level of each process (`getsids`)
+- **Partial** in the sidebar when only some of a view's checks have run, instead of **None**
+- `detections.csv` and `process_owners.csv` in the export, and a SHA-1 column in `persistence.csv`
+- A clear message when the chosen Volatility 3 does not have a plugin
+
+### Volatility 2.28 problems that VolTrace works around
+
+- `pebmasquerade` swaps its two "spoofed" columns, and they only compare text lengths. VolTrace compares the two program paths instead
+- `amcache` removes leading zeros from SHA-1 values. VolTrace puts them back
+- `suspicious_threads` prints an unfilled placeholder in one message. VolTrace removes it
+
+### Changed
+
+- Cases use schema v5. A backup is made first, and earlier versions cannot open a migrated case
+- Trace built with the older rules is marked out of date
+
+## 0.4.1 — Stop, and say when a plugin cannot work
+
+### Added
+
+- **Stop** in Activity. It ends Volatility and every process it started, skips the plugins still waiting, and keeps results that are already stored. It also stops the hashing of an image
+- **Not supported**, a new status for a plugin that cannot read this version of Windows. Some plugins only log this and return no rows, which VolTrace showed as **None found**
+- Tests and the UI build run on macOS and Windows for each pull request
+
+- A warning when `netstat` replaces `netscan`. On Windows 11 build 26100, `netscan` returns nothing and `netstat` misses active and closed connections
+
+### Fixed, after checking against a real Windows 11 image
+
+Choose **Read stored output again** to apply these to an existing case.
+
+- Scheduled tasks and DLLs whose names could not be read were left out. On the test image that was 186 of 300 task rows and 61 of 7,038 DLLs
+- Each service was listed about twice, and every running service whose path was written with `%SystemRoot%` was said to have a different path in memory
+- Loader flagged normal Windows apps whose module lists were paged out, Windows resource files, and DLLs whose file name could not be read
+- Counts and handles from `cmdscan` were shown as typed commands
+- Packaged apps in Shimcache were shown as a row of raw fields
+
+### Changed
+
+- Closing the app ends a plugin that is still running
+- Recorded commands put quotes around paths that contain spaces
+
+### Removed
+
+- Support for images on another computer over SSH, including `VOLTRACE_SSH_VOL3` and `VOLTRACE_SSH_VOL2`. No part of the app could start it. Older cases that use it still open, but plugins need a local copy of the image
+
 ## 0.4.0 — Accurate evidence, new interface
 
 Results in cases made with earlier versions can be wrong or incomplete in the ways listed under Fixed. Open the case and choose **Read stored output again**, then run any plugin still marked **Older**.

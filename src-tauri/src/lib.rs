@@ -4,7 +4,7 @@ use std::sync::{LazyLock, Mutex};
 
 use voltrace_bridge::{
     ingest_local, reprocess, run_job, run_job_with_pid, run_selected, save_volatility, save_volatility2,
-    configured_volatility, configured_volatility2, JobKind,
+    configured_volatility, configured_volatility2, stop, stop_all, BridgeError, JobKind, Stoppable, VolatilityCheck,
 };
 use voltrace_core::{
     app_version, build_and_persist, expand_thread_from_seed, export_case_bundle, generate_narrative,
@@ -12,7 +12,7 @@ use voltrace_core::{
     resolve_evidence, save_ai_config, test_ai_connection, verify_export_bundle, AiNarrative,
     AiProviderConfig, Case, CaseBrief, CaseStatus, EvidenceRecord, EvidenceThread, EvidenceThreadInput,
     ExportResult, GenerateNarrativeRequest, GenerateNarrativeResult, RedactionManifest,
-    RedactionOptions, Snapshot, TraceGraph,
+    RedactionOptions, MemoryHits, Snapshot, TraceGraph, ViewExport,
 };
 use tauri::Manager;
 
@@ -122,6 +122,11 @@ fn raw_row(dir: String, dataset: String, row_id: i64) -> Result<Option<String>, 
 #[tauri::command(async)]
 fn begin_reprocess(dir: String) -> Result<(), String> {
     spawn_job(dir, move |path| reprocess(&path).map_err(|error| error.to_string()))
+}
+
+#[tauri::command(async)]
+fn stop_job(dir: String) -> bool {
+    stop(PathBuf::from(dir).as_path())
 }
 
 #[tauri::command(async)]
@@ -246,6 +251,21 @@ fn process_vads(dir: String, pid: i64) -> Result<Vec<voltrace_core::VadRow>, Str
         .map_err(|error| error.to_string())
 }
 
+/// DLLs and memory ranges are not part of the snapshot, so they are searched here.
+#[tauri::command(async)]
+fn search_memory(dir: String, query: String) -> Result<MemoryHits, String> {
+    Case::open(PathBuf::from(dir).as_path())
+        .and_then(|case| case.search_memory(&query, 200))
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command(async)]
+fn save_view(dir: String, dest: String, view: ViewExport) -> Result<(), String> {
+    Case::open(PathBuf::from(dir).as_path())
+        .and_then(|case| case.save_view(PathBuf::from(dest).as_path(), &view))
+        .map_err(|error| error.to_string())
+}
+
 #[tauri::command(async)]
 fn launch_case() -> Option<String> {
     std::env::args().skip(1).find(|arg| PathBuf::from(arg).join("case.db").is_file())
@@ -259,6 +279,11 @@ fn volatility_path() -> Option<String> {
 #[tauri::command(async)]
 fn set_volatility_path(executable: String) -> Result<(), String> {
     save_volatility(PathBuf::from(executable).as_path()).map_err(|error| error.to_string())
+}
+
+#[tauri::command(async)]
+fn check_volatility() -> Result<VolatilityCheck, String> {
+    voltrace_bridge::check_volatility().map_err(|error| error.to_string())
 }
 
 #[tauri::command(async)]
@@ -414,13 +439,18 @@ where
         }
         jobs.errors.remove(&path);
     }
+    let stoppable = Stoppable::new(&path);
     std::thread::spawn(move || {
+        let _stoppable = stoppable;
         let work_path = path.clone();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(work_path)))
             .unwrap_or_else(|_| Err("The job stopped unexpectedly. See the job log.".into()));
         if let Ok(mut jobs) = JOBS.lock() {
             jobs.active.remove(&path);
-            if let Err(error) = result {
+            // The analyst asked for a stop, so it is not an error to report.
+            if let Err(error) = result.or_else(|error| {
+                if error == BridgeError::Stopped.to_string() { Ok(()) } else { Err(error) }
+            }) {
                 eprintln!("voltrace job: {error}");
                 jobs.errors.insert(path, error);
             }
@@ -447,6 +477,7 @@ pub fn run() {
             dismiss_error,
             raw_row,
             begin_reprocess,
+            stop_job,
             begin_ingest_local,
             begin_analysis,
             begin_analysis_many,
@@ -459,12 +490,15 @@ pub fn run() {
             set_analyst_label,
             process_dlls,
             process_vads,
+            search_memory,
+            save_view,
             launch_case,
             volatility_path,
             set_volatility_path,
             volatility2_path,
             set_volatility2_path,
             set_vol2_profile,
+            check_volatility,
             get_app_version,
             build_trace_graph,
             get_trace_graph,
@@ -481,6 +515,12 @@ pub fn run() {
             generate_ai_narrative,
             export_trace
         ])
-        .run(tauri::generate_context!())
-        .expect("VolTrace DFIR failed to start");
+        .build(tauri::generate_context!())
+        .expect("VolTrace DFIR failed to start")
+        .run(|_, event| {
+            // Volatility would otherwise keep running with nobody to read it.
+            if let tauri::RunEvent::Exit = event {
+                stop_all();
+            }
+        });
 }

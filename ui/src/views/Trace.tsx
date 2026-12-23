@@ -7,9 +7,9 @@ import type { EvidenceIndex } from "./tables";
 
 const KINDS: Record<string, string> = {
   process: "Process", injection: "Injection", loader: "Loader", connection: "Connection",
-  persistence: "Autostart", console: "Console", file: "File",
+  persistence: "Autostart", console: "Console", file: "File", detection: "Tampering",
 };
-const EDGES: Record<string, string> = { spawned: "started", touched_path: "same path" };
+const EDGES: Record<string, string> = { spawned: "started", touched_path: "same path", tampered: "found in" };
 export const edgeLabel = (kind: string) => EDGES[kind] ?? kind.replace(/_/g, " ");
 export const kindLabel = (kind: string) => KINDS[kind] ?? kind;
 
@@ -36,7 +36,7 @@ export function Trace({ graph, state, index, selected, onSelect, onBuild, busy }
   if (!graph) {
     return (
       <Empty title="Trace has not been built">
-        <p>Trace links each process to its parent, connections, injections and autostart entries.</p>
+        <p>Trace links each process to its parent, connections, injections, signs of tampering and autostart entries.</p>
         <button type="button" className="primary" disabled={busy} onClick={onBuild}>Build Trace</button>
       </Empty>
     );

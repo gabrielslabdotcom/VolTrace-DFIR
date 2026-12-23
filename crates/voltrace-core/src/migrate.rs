@@ -5,10 +5,10 @@ use rusqlite::Connection;
 use crate::case::CaseError;
 
 /// Current schema version written by this build.
-pub const USER_VERSION: i32 = 4;
+pub const USER_VERSION: i32 = 5;
 
 /// Case format string after successful migration to USER_VERSION.
-pub const CASE_FORMAT_CURRENT: &str = "4";
+pub const CASE_FORMAT_CURRENT: &str = "5";
 
 pub fn current_user_version(conn: &Connection) -> Result<i32, CaseError> {
     let v: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -45,6 +45,10 @@ pub fn migrate(conn: &Connection) -> Result<i32, CaseError> {
         if version < 4 {
             migrate_to_v4(conn)?;
             version = 4;
+        }
+        if version < 5 {
+            migrate_to_v5(conn)?;
+            version = 5;
         }
         conn.pragma_update(None, "user_version", version)?;
         Ok(version)
@@ -250,6 +254,36 @@ fn migrate_to_v4(conn: &Connection) -> Result<(), CaseError> {
     add_column_if_missing(conn, "persistence", "at_meaning", "TEXT")?;
     add_column_if_missing(conn, "timeline", "sort_at", "TEXT")?;
     add_column_if_missing(conn, "timeline", "meaning", "TEXT")?;
+    Ok(())
+}
+
+/// Signs of tampering, process owners, and file hashes from Amcache.
+fn migrate_to_v5(conn: &Connection) -> Result<(), CaseError> {
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS detections (
+            kind TEXT NOT NULL,
+            finding TEXT NOT NULL,
+            pid INTEGER,
+            name TEXT,
+            address TEXT,
+            path TEXT,
+            detail TEXT,
+            source TEXT,
+            raw_json TEXT
+        );
+        CREATE INDEX IF NOT EXISTS detections_kind ON detections(kind);
+        CREATE TABLE IF NOT EXISTS process_owners (
+            pid INTEGER,
+            process TEXT,
+            sid TEXT NOT NULL,
+            name TEXT,
+            integrity TEXT,
+            source TEXT
+        );
+        "#,
+    )?;
+    add_column_if_missing(conn, "persistence", "sha1", "TEXT")?;
     Ok(())
 }
 

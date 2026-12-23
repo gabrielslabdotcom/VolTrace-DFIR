@@ -9,10 +9,11 @@ mod image;
 mod link;
 mod migrate;
 mod paths;
-mod remote;
+mod capture;
 mod resolve;
 mod rules;
 mod trace;
+mod view;
 mod when;
 
 pub use ai::{
@@ -25,7 +26,7 @@ pub use ai::{
 pub use audit::{AuditEvent, ThreadRevision};
 pub use case::{
     address, AccountRow, Case, CaseError, ClipboardRow, CommandLineRow, ConnectionRow, ConsoleTextRow,
-    DllRow, FileRow, FindingRow, ImageRecord, JobRecord, LdrModuleRow, ModuleRow, PersistenceRow,
+    DetectionRow, DllRow, OwnerRow, FileRow, FindingRow, ImageRecord, JobRecord, LdrModuleRow, ModuleRow, PersistenceRow,
     ProcessRow, Snapshot, TimelineRow, VadRow, WindowRow,
 };
 pub use coverage::{CaseLock, CaseStatus, Coverage, DatasetRun, TraceState};
@@ -38,12 +39,14 @@ pub use export::{
     VerifyResult,
 };
 pub use image::{inspect_raw, RawImage};
+pub use image::ImageError;
 pub use link::{has_exited, ProcessIndex, ProcessLink};
 pub use paths::data_dir;
-pub use rules::Flag;
-pub use when::normalize as normalize_time;
+pub use rules::{normalize_path, Flag};
+pub use view::{Hits, MemoryHit, MemoryHits, ViewCell, ViewExport, ViewRow};
+pub use when::{from_epoch, normalize as normalize_time};
 pub use migrate::{CASE_FORMAT_CURRENT, USER_VERSION};
-pub use remote::{capture_ssh, powershell, ps_quote, read_pipes, Captured, RemoteFile};
+pub use capture::{read_pipes, Captured};
 pub use resolve::{resolve_evidence, EvidenceRecord};
 pub use trace::{
     app_version, build_and_persist, build_case_brief, build_trace_graph, detect_gaps,

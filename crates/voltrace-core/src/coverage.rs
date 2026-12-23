@@ -29,7 +29,7 @@ pub struct DatasetRun {
 #[serde(rename_all = "camelCase")]
 pub struct Coverage {
     pub key: String,
-    /// not_run, running, found, empty, failed or interrupted.
+    /// not_run, running, found, empty, failed, interrupted, stopped or unsupported.
     pub status: String,
     pub count: i64,
     /// Rows on screen come from an earlier run than the latest attempt.
@@ -89,6 +89,15 @@ const DATASETS: &[(&str, &str, &str)] = &[
     ("filescan", "files", "1"),
     ("timeliner", "timeline", "kind = 'timeliner'"),
     ("wndscan", "windows", "1"),
+    ("masquerade", "detections", "kind = 'masquerade'"),
+    ("ghosting", "detections", "kind = 'ghosting'"),
+    ("hollowing", "detections", "kind = 'hollowing'"),
+    ("threads", "detections", "kind = 'threads'"),
+    ("etwpatch", "detections", "kind = 'etwpatch'"),
+    ("svcdiff", "detections", "kind = 'svcdiff'"),
+    ("drivermodule", "detections", "kind = 'drivermodule'"),
+    ("amcache", "persistence", "kind = 'amcache'"),
+    ("owners", "process_owners", "1"),
 ];
 
 /// Tables that hold evidence derived from the current image.
@@ -107,6 +116,8 @@ const EVIDENCE_TABLES: &[&str] = &[
     "files",
     "windows",
     "vads",
+    "detections",
+    "process_owners",
     "timeline",
     "dataset_runs",
 ];
@@ -283,13 +294,15 @@ impl Case {
                 Some("succeeded") if count > 0 => "found",
                 Some("succeeded") => "empty",
                 Some("interrupted") => "interrupted",
+                Some("stopped") => "stopped",
+                Some("unsupported") => "unsupported",
                 Some(_) => "failed",
                 None if count > 0 => "found",
                 None => "not_run",
             }
             .into();
             item.earlier_rows =
-                count > 0 && matches!(item.status.as_str(), "failed" | "interrupted" | "running");
+                count > 0 && matches!(item.status.as_str(), "failed" | "interrupted" | "stopped" | "unsupported" | "running");
             item.outdated = match source.and_then(|dataset| dataset.run_id) {
                 Some(run_id) => by_id
                     .get(&run_id)
@@ -404,6 +417,7 @@ impl Case {
             "persistence" => "persistence",
             "ldr_modules" => "ldr_modules",
             "vads" => "vads",
+            "detections" => "detections",
             _ => return Err(CaseError::Message(format!("no raw rows for {dataset}"))),
         };
         let raw: Option<Option<String>> = self

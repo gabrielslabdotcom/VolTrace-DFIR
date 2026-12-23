@@ -1,15 +1,16 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use voltrace_core::{
-    address, data_dir, has_exited, read_pipes, AnalysisRun, Case, CaseError, CaseLock, ProcessRow,
+    address, data_dir, has_exited, read_pipes, AnalysisRun, Case, CaseError, CaseLock, ImageError, ProcessRow,
     SourceArtifact,
 };
 use thiserror::Error;
 
 use crate::parse::{self, ParseError};
+use crate::stop;
 
 #[derive(Debug, Error)]
 pub enum BridgeError {
@@ -21,6 +22,11 @@ pub enum BridgeError {
     NoImage,
     #[error("another job is already running on this case")]
     Busy,
+    #[error("Stopped.")]
+    Stopped,
+    /// The plugin works, but not on this kind of image.
+    #[error("{0}")]
+    Unsupported(String),
     #[error("{0}")]
     Message(String),
 }
@@ -49,6 +55,12 @@ pub enum JobKind {
     Shellbags,
     LdrModules,
     VadInfo,
+    Tampering,
+    Threads,
+    Logging,
+    Hidden,
+    Amcache,
+    Owners,
 }
 
 impl JobKind {
@@ -76,15 +88,22 @@ impl JobKind {
             "shellbags" => Some(Self::Shellbags),
             "ldrmodules" | "loader" => Some(Self::LdrModules),
             "vadinfo" => Some(Self::VadInfo),
+            "tampering" => Some(Self::Tampering),
+            "threads" => Some(Self::Threads),
+            "logging" => Some(Self::Logging),
+            "hidden" => Some(Self::Hidden),
+            "amcache" => Some(Self::Amcache),
+            "owners" => Some(Self::Owners),
             _ => None,
         }
     }
 }
 
 struct Engine {
-    transport: String,
+    case_dir: PathBuf,
     dump: String,
-    ssh_host: Option<String>,
+    /// Ask Volatility 3 for a body file in this folder instead of rows.
+    body: Option<PathBuf>,
 }
 
 /// Finished plugin process.
@@ -125,7 +144,10 @@ impl Output {
         const VOLATILITY_2: &[&str] = &[
             "clipboard", "sam", "lsa", "cached", "filescan", "timeliner", "wndscan", "shellbags", "connscan",
         ];
-        if self.slug.starts_with("vol2_") || VOLATILITY_2.contains(&self.slug.as_str()) {
+        // Volatility 3 plugin names contain a dot. Older cases used these
+        // names for Volatility 2 output.
+        let old = !self.plugin.contains('.') && VOLATILITY_2.contains(&self.slug.as_str());
+        if self.slug.starts_with("vol2_") || old {
             "volatility2"
         } else {
             "volatility3"
@@ -191,21 +213,36 @@ fn open_locked(case_dir: &Path) -> Result<(Case, CaseLock), BridgeError> {
 
 /// Report every failure in a batch, not only the first.
 fn all(results: Vec<Result<(), BridgeError>>) -> Result<(), BridgeError> {
-    let mut errors: Vec<BridgeError> = results.into_iter().filter_map(Result::err).collect();
+    let mut stopped = false;
+    let mut errors: Vec<BridgeError> = results
+        .into_iter()
+        .filter_map(Result::err)
+        .filter(|error| {
+            let stop = matches!(error, BridgeError::Stopped);
+            stopped |= stop;
+            !stop
+        })
+        .collect();
     match errors.len() {
+        0 if stopped => Err(BridgeError::Stopped),
         0 => Ok(()),
         1 => Err(errors.remove(0)),
-        _ => Err(BridgeError::Message(
-            errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"),
-        )),
+        _ => {
+            let unsupported = errors.iter().all(|error| matches!(error, BridgeError::Unsupported(_)));
+            let text = errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
+            Err(if unsupported { BridgeError::Unsupported(text) } else { BridgeError::Message(text) })
+        }
     }
 }
 
 /// Catch a dump that was moved, or changed since it was hashed.
 fn check_image(case: &Case) -> Result<(), BridgeError> {
     let image = case.image()?.ok_or(BridgeError::NoImage)?;
-    if image.transport == "ssh" {
-        return Ok(());
+    if image.transport != "local" {
+        return Err(BridgeError::Message(
+            "This case uses an image on another computer over SSH, which VolTrace no longer supports. The stored results can still be read. To run plugins, choose a local copy of the image."
+                .into(),
+        ));
     }
     let size = std::fs::metadata(&image.path)
         .map_err(|error| BridgeError::Message(format!("Cannot read the memory image {}: {error}", image.path)))?
@@ -239,16 +276,33 @@ fn dispatch(case: &Case, kind: JobKind) -> Result<(), BridgeError> {
         JobKind::FillIn => all(vec![run_command_lines(case), run_modules(case), run_dlls(case)]),
         JobKind::Clipboard => run_vol2(case, "clipboard", "clipboard", true),
         // Volatility 2.6 has no JSON output for hashdump.
-        JobKind::Sam => run_vol2(case, "sam", "hashdump", false),
-        JobKind::Lsa => run_vol2(case, "lsa", "lsadump", true),
-        JobKind::Cached => run_vol2(case, "cached", "cachedump", true),
+        JobKind::Sam => run_either(case, "sam", "windows.registry.hashdump", "hashdump", false),
+        JobKind::Lsa => run_either(case, "lsa", "windows.registry.lsadump", "lsadump", true),
+        JobKind::Cached => run_either(case, "cached", "windows.registry.cachedump", "cachedump", true),
         JobKind::SuggestProfile => run_suggest_profile(case),
         JobKind::Connscan => run_connscan(case),
-        JobKind::Filescan => run_vol2(case, "filescan", "filescan", true),
-        JobKind::Timeliner => run_vol2(case, "timeliner", "timeliner", true),
-        JobKind::Wndscan => run_vol2(case, "wndscan", "wndscan", true),
+        JobKind::Filescan => run_either(case, "filescan", "windows.filescan", "filescan", true),
+        JobKind::Timeliner => run_either(case, "timeliner", TIMELINER, "timeliner", true),
+        // The short name also matches windows.windowstations.
+        JobKind::Wndscan => run_either(case, "wndscan", "windows.windows.Windows", "wndscan", true),
         JobKind::Shellbags => run_vol2(case, "shellbags", "shellbags", true),
         JobKind::LdrModules => run_ldr_modules(case),
+        // Quickest first, so results appear while the slow ones run.
+        JobKind::Tampering => all(vec![
+            run_vol3(case, "masquerade", "pebmasquerade", &["windows.malware.pebmasquerade"]),
+            run_malware(case, "ghosting", "processghosting"),
+            run_malware(case, "hollowing", "hollowprocesses"),
+        ]),
+        JobKind::Threads => run_malware(case, "threads", "suspicious_threads"),
+        JobKind::Logging => run_vol3(case, "etwpatch", "etwpatch", &["windows.etwpatch"]),
+        JobKind::Hidden => all(vec![
+            run_malware(case, "svcdiff", "svcdiff"),
+            run_malware(case, "drivermodule", "drivermodule"),
+        ]),
+        JobKind::Amcache => {
+            run_vol3(case, "amcache", "amcache", &["windows.registry.amcache", "windows.amcache"])
+        }
+        JobKind::Owners => run_vol3(case, "owners", "getsids", &["windows.getsids"]),
         JobKind::VadInfo => Err(BridgeError::Message(
             "VAD detail needs a process. Select a process and load VADs.".into(),
         )),
@@ -264,6 +318,9 @@ fn record<'a>(
     plugin: &str,
     collect: impl FnOnce(&mut Session<'a>) -> Result<(), BridgeError>,
 ) -> Result<(), BridgeError> {
+    if stop::stopped(case.dir()) {
+        return Err(BridgeError::Stopped);
+    }
     let engine = engine(case)?;
     let job = case.start_job(kind, plugin)?;
     let run = case.begin_analysis_run(Some(job), kind, Some(plugin), None, None)?;
@@ -285,6 +342,8 @@ fn record<'a>(
     let (outcome, exit) = match &stored {
         Ok(_) => ("succeeded", 0),
         Err(BridgeError::Parse(_)) => ("parse_failed", session.last_status),
+        Err(BridgeError::Stopped) => ("stopped", session.last_status),
+        Err(BridgeError::Unsupported(_)) => ("unsupported", session.last_status),
         Err(_) => ("failed", session.last_status),
     };
     let mut detail = serde_json::json!({ "kind": kind, "plugin": session.plugins.join(" + ") });
@@ -303,7 +362,10 @@ fn record<'a>(
     }
     // Finish the run first. The UI reloads when the job count changes.
     case.finish_analysis_run(run, outcome, Some(exit), Some(ms))?;
-    let status = if stored.is_ok() { "succeeded" } else { "failed" };
+    let status = match outcome {
+        "succeeded" | "stopped" | "unsupported" => outcome,
+        _ => "failed",
+    };
     case.finish_job(job, status, &session.notes.join("\n\n"), ms)?;
     case.append_audit(
         "analysis_run",
@@ -322,7 +384,7 @@ impl Session<'_> {
     fn vol3(&mut self, slug: &str, names: &[&str], extra: &[&str]) -> Result<PluginRun, BridgeError> {
         let mut last = None;
         for (index, name) in names.iter().enumerate() {
-            let command = self.engine.command(name, extra).map_err(BridgeError::Message)?;
+            let command = self.engine.command(name, extra);
             let (case, job, before) = (self.case, self.job, self.notes.join("\n\n"));
             let run = self.engine.run(name, extra, |log| {
                 let _ = case.update_job_log(job, &format!("{before}\n\n{log}"));
@@ -338,7 +400,7 @@ impl Session<'_> {
     }
 
     fn vol2(&mut self, slug: &str, plugin: &str, json: bool) -> Result<PluginRun, BridgeError> {
-        let (executable, profile) = require_vol2(self.case, &self.engine)?;
+        let (executable, profile) = require_vol2(self.case)?;
         let profile = format!("--profile={profile}");
         let mut args = vec![profile.as_str(), plugin];
         if json {
@@ -378,6 +440,11 @@ impl Session<'_> {
         mut run: PluginRun,
     ) -> Result<PluginRun, BridgeError> {
         run.plugin = plugin.to_string();
+        // Some plugins log why they could not work, then exit normally with no
+        // rows. That is not the same as finding nothing.
+        if run.status == 0 && parse::no_rows(&run.stdout) && parse::gave_up(&run.stderr) {
+            run.status = 1;
+        }
         self.last_status = run.status;
         self.commands.push(command);
         self.plugins.push(plugin.to_string());
@@ -393,6 +460,9 @@ impl Session<'_> {
             self.case.persist_plugin_artifacts(self.run, self.job, slug, &run.raw_stdout, &run.stderr)?;
         if !run.stderr.trim().is_empty() {
             self.notes.push(run.stderr.trim().to_string());
+        }
+        if stop::stopped(self.case.dir()) {
+            return Err(BridgeError::Stopped);
         }
         if run.replaced {
             self.notes.push(format!(
@@ -422,6 +492,27 @@ fn succeeded(run: PluginRun) -> Result<PluginRun, BridgeError> {
                 .into(),
         ));
     }
+    if let Some(library) = missing_library(&run) {
+        return Err(BridgeError::Message(format!(
+            "{} needs {library}, which this copy of Volatility 3 does not have. Install it where Volatility 3 is installed.",
+            run.plugin
+        )));
+    }
+    if parse::memory_unreadable(&run.stderr) {
+        return Err(BridgeError::Message(format!(
+            "{} could not read data it needs from this image. Windows may have moved it to disk. This does not mean that there is nothing to find.",
+            run.plugin
+        )));
+    }
+    if parse::plugin_missing(&run.stderr, run.status) {
+        return Err(BridgeError::Message(format!(
+            "This copy of Volatility 3 does not have {}. A newer version may.",
+            run.plugin
+        )));
+    }
+    if let Some(reason) = parse::unsupported(&run.stderr) {
+        return Err(BridgeError::Unsupported(format!("{} does not support this image. {reason}", run.plugin)));
+    }
     // The full output is in the job log. The end of it usually names the cause.
     let output = if run.stderr.trim().is_empty() { &run.stdout } else { &run.stderr };
     let lines: Vec<&str> = output.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
@@ -432,6 +523,12 @@ fn succeeded(run: PluginRun) -> Result<PluginRun, BridgeError> {
     Err(BridgeError::Message(format!("{} failed (exit status {}). {cause}", run.plugin, run.status)))
 }
 
+/// Volatility 3 leaves out a plugin when a library it needs is not installed.
+fn missing_library(run: &PluginRun) -> Option<&'static str> {
+    let hashes = ["hashdump", "lsadump", "cachedump"].iter().any(|name| run.plugin.ends_with(name));
+    (parse::plugin_missing(&run.stderr, run.status) && run.plugin.contains('.') && hashes).then_some("pycryptodome")
+}
+
 fn run_vol3(case: &Case, kind: &str, slug: &str, names: &[&str]) -> Result<(), BridgeError> {
     record(case, kind, names[0], |session| {
         succeeded(session.vol3(slug, names, &[])?)?;
@@ -439,9 +536,67 @@ fn run_vol3(case: &Case, kind: &str, slug: &str, names: &[&str]) -> Result<(), B
     })
 }
 
+/// Plugins that newer versions of Volatility 3 moved into `windows.malware`.
+fn run_malware(case: &Case, kind: &str, plugin: &str) -> Result<(), BridgeError> {
+    let (new, old) = (format!("windows.malware.{plugin}"), format!("windows.{plugin}"));
+    run_vol3(case, kind, plugin, &[&new, &old])
+}
+
 fn run_vol2(case: &Case, kind: &str, plugin: &str, json: bool) -> Result<(), BridgeError> {
     record(case, kind, plugin, |session| {
         succeeded(session.vol2(session.kind, plugin, json)?)?;
+        Ok(())
+    })
+}
+
+const TIMELINER: &str = "timeliner.Timeliner";
+
+/// Events that no other choice collects. Processes, DLLs, connections and
+/// registry entries are in the timeline already.
+const TIMELINE_SOURCES: &[&str] =
+    &["--create-bodyfile", "--plugin-filter", "thrdscan", "unloadedmodules", "symlinkscan", "mftscan"];
+
+/// Volatility 3 first. Volatility 2 runs only when Volatility 3 has no such
+/// plugin or cannot read this version of Windows, never because it found nothing.
+fn run_either(case: &Case, kind: &str, plugin: &str, plugin2: &str, json: bool) -> Result<(), BridgeError> {
+    record(case, kind, plugin, |session| {
+        let mut extra: &[&str] = &[];
+        if kind == "timeliner" {
+            // The normal output gives every row the dates of the last item
+            // (Volatility 2.28). The body file has the right ones.
+            session.engine.body = Some(case.dir().join("jobs").join(session.job.to_string()).join("body"));
+            extra = TIMELINE_SOURCES;
+        }
+        let run = session.vol3(kind, &[plugin], extra)?;
+        let other = parse::plugin_missing(&run.stderr, run.status)
+            || parse::unsupported(&run.stderr).is_some()
+            || parse::symbol_failure(&run.stderr, run.status);
+        // Every image has threads, and every desktop has windows.
+        let implausible = run.status == 0
+            && match kind {
+                "timeliner" => parse::parse_timeliner(&run.stdout, "volatility3")?.is_empty(),
+                "wndscan" => parse::no_rows(&run.stdout),
+                _ => false,
+            };
+        if run.status == 0 && !implausible {
+            return Ok(());
+        }
+        let first = if implausible {
+            Err(BridgeError::Unsupported(format!(
+                "{plugin} returned nothing, although every running Windows has some. It probably cannot read this version."
+            )))
+        } else {
+            succeeded(run).map(drop)
+        };
+        if !(other || implausible) || require_vol2(case).is_err() {
+            return first;
+        }
+        session.outputs.clear();
+        session.notes.push(format!("Volatility 3 could not do this. Trying Volatility 2 {plugin2}."));
+        let second = succeeded(session.vol2(&format!("vol2_{kind}"), plugin2, json)?).map(drop);
+        if second.is_err() {
+            return all(vec![first, second]);
+        }
         Ok(())
     })
 }
@@ -458,7 +613,7 @@ fn run_processes(case: &Case) -> Result<(), BridgeError> {
         }
         // Volatility 2 can read images that Volatility 3 has no symbols for.
         let no_symbols = listed.status == 0 || parse::symbol_failure(&listed.stderr, listed.status);
-        if !no_symbols || require_vol2(case, &session.engine).is_err() {
+        if !no_symbols || require_vol2(case).is_err() {
             succeeded(listed)?;
             return Err(BridgeError::Message("Volatility 3 did not return a process list.".into()));
         }
@@ -498,7 +653,7 @@ fn run_network(case: &Case) -> Result<(), BridgeError> {
         let scan = session.vol3("netscan", &["windows.netscan"], &[])?;
         let rows = parse::parse_connections(&scan.stdout, "volatility3");
         if scan.status == 0 && rows?.is_empty() {
-            session.notes.push("netscan found nothing. Trying netstat.".into());
+            session.notes.push("netscan found nothing, which can mean it cannot read this Windows build. Trying netstat, which can miss active and closed connections.".into());
         } else if scan.status == 0 {
             return Ok(());
         }
@@ -577,7 +732,7 @@ fn run_keys(case: &Case) -> Result<(), BridgeError> {
 
 fn run_consoles(case: &Case) -> Result<(), BridgeError> {
     record(case, "consoles", "windows.cmdscan + windows.consoles", |session| {
-        if require_vol2(case, &session.engine).is_ok() {
+        if require_vol2(case).is_ok() {
             succeeded(session.vol2("vol2_consoles", "consoles", false)?)?;
             return Ok(());
         }
@@ -596,9 +751,7 @@ fn run_consoles(case: &Case) -> Result<(), BridgeError> {
 
 fn run_suggest_profile(case: &Case) -> Result<(), BridgeError> {
     record(case, "suggest", "imageinfo", |session| {
-        let executable = session
-            .engine
-            .vol2_executable()
+        let executable = configured_volatility2()
             .ok_or_else(|| BridgeError::Message("Choose Volatility 2 in Settings.".into()))?;
         succeeded(session.vol2_args("vol2_imageinfo", "imageinfo", &executable, &["imageinfo"])?)?;
         Ok(())
@@ -626,9 +779,8 @@ fn vol2_profile(case: &Case) -> Result<Option<String>, BridgeError> {
         .filter(|value| !value.trim().is_empty()))
 }
 
-fn require_vol2(case: &Case, engine: &Engine) -> Result<(String, String), BridgeError> {
-    let executable = engine
-        .vol2_executable()
+fn require_vol2(case: &Case) -> Result<(String, String), BridgeError> {
+    let executable = configured_volatility2()
         .ok_or_else(|| BridgeError::Message("Choose Volatility 2 in Settings.".into()))?;
     let profile = vol2_profile(case)?.ok_or_else(|| {
         BridgeError::Message("Choose a Volatility 2 profile for this image in Settings.".into())
@@ -647,6 +799,7 @@ fn store(case: &Case, kind: &str, run: i64, outputs: &[Output]) -> Result<Stored
     let artifact = first.and_then(Output::artifact_id);
     let run_id = Some(run);
     let mut from = 0;
+    let mut compared = None;
     let (count, label) = match kind {
         "processes" => {
             from = outputs
@@ -742,17 +895,49 @@ fn store(case: &Case, kind: &str, run: i64, outputs: &[Output]) -> Result<Stored
             case.replace_dlls(&rows)?;
             (rows.len(), "DLLs")
         }
-        "services" | "tasks" | "userassist" | "shimcache" | "shellbags" => {
+        "services" | "tasks" | "userassist" | "shimcache" | "shellbags" | "amcache" => {
             let (name, rows, label) = match kind {
                 "services" => ("service", parse::parse_services(text, source)?, "services"),
                 "tasks" => ("task", parse::parse_tasks(text, source)?, "scheduled tasks"),
                 "userassist" => ("userassist", parse::parse_userassist(text, source)?, "UserAssist entries"),
                 "shimcache" => ("shimcache", parse::parse_shimcache(text, source)?, "Shimcache entries"),
+                "amcache" => ("amcache", parse::parse_amcache(text, source)?, "Amcache entries"),
                 _ => ("shellbag", parse::parse_shellbags(text, source)?, "shellbags"),
             };
             case.replace_persistence(name, &rows)?;
             case.upsert_observations_for_persistence(&rows, run_id, artifact)?;
             (rows.len(), label)
+        }
+        "masquerade" => {
+            let (rows, both, processes) = parse::parse_masquerade(text, source)?;
+            if both == 0 && processes > 0 {
+                return Err(BridgeError::Unsupported(
+                    "No process had both program paths in memory, so nothing could be compared.".into(),
+                ));
+            }
+            compared = Some(format!("{both} of {processes} processes had both paths in memory and were compared"));
+            case.replace_detections(kind, &rows)?;
+            case.upsert_observations_for_detections(&rows, run_id, artifact)?;
+            (rows.len(), "disguised programs")
+        }
+        "ghosting" | "hollowing" | "threads" | "etwpatch" | "svcdiff" | "drivermodule" => {
+            let rows = parse::parse_detections(kind, text, source)?;
+            case.replace_detections(kind, &rows)?;
+            case.upsert_observations_for_detections(&rows, run_id, artifact)?;
+            let label = match kind {
+                "ghosting" => "deleted program files",
+                "hollowing" => "signs of replaced programs",
+                "threads" => "signs of suspicious threads",
+                "etwpatch" => "changed logging functions",
+                "svcdiff" => "hidden services",
+                _ => "drivers without a listed module",
+            };
+            (rows.len(), label)
+        }
+        "owners" => {
+            let rows = parse::parse_owners(text, source)?;
+            case.replace_owners(&rows)?;
+            (rows.len(), "process owners")
         }
         "runkeys" => {
             // One output per registry key.
@@ -831,7 +1016,10 @@ fn store(case: &Case, kind: &str, run: i64, outputs: &[Output]) -> Result<Stored
     }
     case.rebuild_timeline()?;
     Ok(Stored {
-        summary: format!("{count} {label}"),
+        summary: match compared {
+            Some(note) => format!("{count} {label}. {note}"),
+            None => format!("{count} {label}"),
+        },
         rows: count,
         from,
     })
@@ -861,7 +1049,8 @@ fn with_scan_details(row: ProcessRow, scanned: &[ProcessRow]) -> ProcessRow {
 const DATASET_KINDS: &[&str] = &[
     "processes", "psxview", "cmdline", "network", "injections", "ldrmodules", "modules", "dlls", "services",
     "tasks", "runkeys", "userassist", "shimcache", "shellbags", "consoles", "clipboard", "sam", "lsa", "cached",
-    "filescan", "timeliner", "wndscan",
+    "filescan", "timeliner", "wndscan", "masquerade", "ghosting", "hollowing", "threads", "etwpatch", "svcdiff",
+    "drivermodule", "amcache", "owners",
 ];
 
 /// Read the stored plugin output again with the current parsers. Volatility
@@ -873,6 +1062,7 @@ pub fn reprocess(case_dir: &Path) -> Result<(), BridgeError> {
     let result = reprocess_all(&case, job);
     let (status, log) = match &result {
         Ok(log) => ("succeeded", log.clone()),
+        Err(BridgeError::Stopped) => ("stopped", "Stopped. Results already read again were kept.".into()),
         Err(error) => ("failed", error.to_string()),
     };
     case.finish_job(job, status, &log, elapsed(started))?;
@@ -908,6 +1098,9 @@ fn reprocess_all(case: &Case, job: i64) -> Result<String, BridgeError> {
     let mut lines = Vec::new();
     let mut failures = 0;
     for old in &plan {
+        if stop::stopped(case.dir()) {
+            return Err(BridgeError::Stopped);
+        }
         match reprocess_run(case, job, old, &artifacts[&old.id]) {
             Ok(summary) => lines.push(format!("{}: {summary}", old.kind)),
             Err(error) => {
@@ -983,7 +1176,11 @@ fn read_outputs(
         )?;
         let plugin = plugins
             .iter()
-            .find(|plugin| plugin.rsplit('.').next() == Some(slug.trim_start_matches("vol2_")))
+            .find(|plugin| {
+                // After a fallback the run names a plugin from each version.
+                let second = slug.starts_with("vol2_");
+                second != plugin.contains('.') && (second || plugin.rsplit('.').next() == Some(slug.as_str()))
+            })
             .or(plugins.first())
             .map(|plugin| (*plugin).to_string())
             .unwrap_or_default();
@@ -1021,6 +1218,93 @@ pub fn configured_volatility() -> Option<String> {
 /// The Volatility 2 path that a local run would use, if one is set.
 pub fn configured_volatility2() -> Option<String> {
     saved_volatility2().or_else(|| trimmed_path(std::env::var("VOLTRACE_VOL2").ok()))
+}
+
+/// What this copy of Volatility 3 can do, for Settings.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VolatilityCheck {
+    pub version: String,
+    pub features: Vec<Feature>,
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Feature {
+    pub label: &'static str,
+    pub available: bool,
+    /// Why not, and what would help.
+    pub note: Option<String>,
+}
+
+/// Feature, and its plugins with every name they have had.
+const FEATURES: &[(&str, &[&[&str]])] = &[
+    ("Processes", &[&["windows.pslist"], &["windows.psscan"], &["windows.cmdline"], &["windows.malware.psxview", "windows.psxview"]]),
+    ("Connections", &[&["windows.netscan"], &["windows.netstat"]]),
+    ("Injections", &[&["windows.malware.malfind", "windows.malfind"], &["windows.vadinfo"]]),
+    ("Loader lists, DLLs and kernel modules", &[&["windows.malware.ldrmodules", "windows.ldrmodules"], &["windows.dlllist"], &["windows.modules"]]),
+    ("Autostart and program history", &[&["windows.svcscan"], &["windows.registry.scheduled_tasks", "windows.scheduled_tasks"], &["windows.registry.printkey"], &["windows.registry.userassist"], &["windows.shimcachemem"]]),
+    ("Console text", &[&["windows.cmdscan"], &["windows.consoles"]]),
+    ("Process owners", &[&["windows.getsids"]]),
+    ("Amcache", &[&["windows.registry.amcache", "windows.amcache"]]),
+    ("Hidden services and drivers", &[&["windows.malware.svcdiff", "windows.svcdiff"], &["windows.malware.drivermodule", "windows.drivermodule"]]),
+    ("Process tampering", &[&["windows.malware.pebmasquerade", "windows.pebmasquerade"], &["windows.malware.processghosting", "windows.processghosting"], &["windows.malware.hollowprocesses", "windows.hollowprocesses"]]),
+    ("Suspicious threads", &[&["windows.malware.suspicious_threads", "windows.suspicious_threads"]]),
+    ("Tampered logging", &[&["windows.etwpatch"]]),
+    ("Files", &[&["windows.filescan"]]),
+    ("Window titles", &[&["windows.windows"]]),
+    ("Extra timeline events", &[&["timeliner"]]),
+    ("File system events in the timeline", &[&["windows.mftscan"]]),
+    ("Account hashes and secrets", &[&["windows.registry.hashdump"], &["windows.registry.lsadump"], &["windows.registry.cachedump"]]),
+];
+
+/// Ask the chosen Volatility 3 which plugins it can load.
+pub fn check_volatility() -> Result<VolatilityCheck, BridgeError> {
+    let executable = resolve_local_vol3(saved_volatility(), std::env::var("VOLTRACE_VOL3").ok());
+    let output = Command::new(&executable)
+        .arg("-h")
+        // Argparse wraps long lines at the width of the terminal.
+        .env("COLUMNS", "200")
+        .env("PYTHONIOENCODING", "utf-8")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| BridgeError::Message(format!("Could not start {executable}. {error}")))?;
+    let text = format!("{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    let version = parse::tool_version(&text).ok_or_else(|| BridgeError::Message("That program is not Volatility 3.".into()))?;
+    if !version.starts_with("Volatility 3") {
+        return Err(BridgeError::Message(format!("{version} is chosen here. Choose a Volatility 3 executable.")));
+    }
+    Ok(VolatilityCheck { version, features: features(&text) })
+}
+
+fn features(help: &str) -> Vec<Feature> {
+    let (listed, broken) = help.split_once("could not be loaded").unwrap_or((help, ""));
+    // A plugin line is "    windows.pslist.PsList", sometimes with a description.
+    let has = |name: &str| {
+        listed.lines().any(|line| {
+            line.trim_start().strip_prefix(name).and_then(|rest| rest.strip_prefix('.')).is_some_and(|rest| rest.starts_with(char::is_uppercase))
+        })
+    };
+    let failed = |name: &str| {
+        broken.split([',', '\n']).any(|part| part.trim().strip_prefix("volatility3.plugins.") == Some(name))
+    };
+    FEATURES
+        .iter()
+        .map(|(label, plugins)| {
+            let missing: Vec<&str> = plugins.iter().filter(|names| !names.iter().any(|name| has(name))).map(|names| names[0]).collect();
+            let library = match *label {
+                "Account hashes and secrets" => "pycryptodome",
+                "File system events in the timeline" => "yara-python",
+                _ => "a library that is not installed",
+            };
+            let note = match missing.first() {
+                None => None,
+                Some(_) if plugins.iter().flat_map(|names| names.iter()).any(|name| failed(name)) => Some(format!("Needs {library}")),
+                Some(_) => Some(format!("This version does not have {}", missing.join(", "))),
+            };
+            Feature { label, available: missing.is_empty(), note }
+        })
+        .collect()
 }
 
 pub fn save_volatility(executable: &Path) -> Result<(), BridgeError> {
@@ -1063,192 +1347,81 @@ fn resolve_local_vol3(saved: Option<String>, configured: Option<String>) -> Stri
 fn engine(case: &Case) -> Result<Engine, BridgeError> {
     let image = case.image()?.ok_or(BridgeError::NoImage)?;
     Ok(Engine {
-        transport: image.transport,
+        case_dir: case.dir().to_path_buf(),
         dump: image.path,
-        ssh_host: image.ssh_host,
+        body: None,
     })
 }
 
 impl Engine {
-    fn require_ssh_host(&self) -> Result<String, String> {
-        match &self.ssh_host {
-            Some(host) if !host.trim().is_empty() => Ok(host.clone()),
-            _ => Err("SSH image is missing ssh_host.".into()),
-        }
+    fn vol3(&self) -> String {
+        resolve_local_vol3(saved_volatility(), std::env::var("VOLTRACE_VOL3").ok())
     }
 
-    fn vol3(&self) -> Result<String, String> {
-        if self.transport == "ssh" {
-            match std::env::var("VOLTRACE_SSH_VOL3") {
-                Ok(path) if !path.trim().is_empty() => Ok(path.trim().to_string()),
-                _ => Err(
-                    "Set VOLTRACE_SSH_VOL3 to the Volatility 3 executable on the SSH host.".into(),
-                ),
-            }
-        } else {
-            Ok(resolve_local_vol3(
-                saved_volatility(),
-                std::env::var("VOLTRACE_VOL3").ok(),
-            ))
+    /// Everything after the executable.
+    fn vol3_args(&self, plugin: &str, extra: &[&str]) -> Vec<String> {
+        let cache = data_dir();
+        let mut args = vec!["-f".into(), self.dump.clone(), "-r".into()];
+        match &self.body {
+            Some(folder) => args.extend(["none".into(), "-o".into(), folder.display().to_string()]),
+            None => args.push("json".into()),
         }
-    }
-
-    fn vol2_executable(&self) -> Option<String> {
-        if self.transport == "ssh" {
-            trimmed_path(std::env::var("VOLTRACE_SSH_VOL2").ok())
-        } else {
-            configured_volatility2()
-        }
-    }
-
-    fn command(&self, plugin: &str, extra: &[&str]) -> Result<String, String> {
-        let vol3 = self.vol3()?;
-        let mut parts = vec![
-            vol3,
-            "-f".into(),
-            self.dump.clone(),
-            "-r".into(),
-            "json".into(),
+        args.extend([
             "--cache-path".into(),
-            self.cache_path(),
+            cache.display().to_string(),
             "-s".into(),
-            self.symbol_path(),
+            cache.join("symbols").display().to_string(),
             plugin.into(),
-        ];
-        parts.extend(extra.iter().map(|part| (*part).to_string()));
-        Ok(parts.join(" "))
+        ]);
+        args.extend(extra.iter().map(|part| (*part).to_string()));
+        args
     }
 
-    fn cache_path(&self) -> String {
-        if self.transport == "ssh" {
-            r"C:\ProgramData\VolTrace".to_string()
-        } else {
-            data_dir().display().to_string()
-        }
-    }
-
-    fn symbol_path(&self) -> String {
-        std::path::Path::new(&self.cache_path())
-            .join("symbols")
-            .display()
-            .to_string()
-    }
-
-    fn ensure_cache_dir(&self) -> Result<(), String> {
-        let path = self.symbol_path();
-        if self.transport == "ssh" {
-            let host = self.require_ssh_host()?;
-            let remote = format!("cmd /c if not exist {path} mkdir {path}");
-            let output = Command::new("ssh")
-                .arg("-o")
-                .arg("BatchMode=yes")
-                .arg("-o")
-                .arg("ConnectTimeout=20")
-                .arg(&host)
-                .arg(&remote)
-                .output()
-                .map_err(|err| format!("could not create Volatility cache at {path}: {err}"))?;
-            if !output.status.success() {
-                let detail = String::from_utf8_lossy(&output.stderr);
-                return Err(format!("could not create Volatility cache at {path}: {detail}"));
-            }
-            Ok(())
-        } else {
-            std::fs::create_dir_all(&path)
-                .map_err(|err| format!("could not create Volatility cache at {path}: {err}"))
-        }
+    /// The command as recorded for the analyst, quoted where needed.
+    fn command(&self, plugin: &str, extra: &[&str]) -> String {
+        std::iter::once(self.vol3())
+            .chain(self.vol3_args(plugin, extra))
+            .map(|part| if part.contains(' ') { format!("\"{part}\"") } else { part })
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     fn run(&self, plugin: &str, extra: &[&str], on_log: impl FnMut(&str)) -> PluginRun {
-        if let Err(message) = self.ensure_cache_dir() {
-            return PluginRun::failed(message);
+        let symbols = data_dir().join("symbols");
+        if let Err(error) = std::fs::create_dir_all(&symbols) {
+            return PluginRun::failed(format!(
+                "could not create Volatility cache at {}: {error}",
+                symbols.display()
+            ));
         }
-        let command = match self.command(plugin, extra) {
-            Ok(command) => command,
-            Err(message) => {
-                return PluginRun::failed(message);
-            }
-        };
-        let result = if self.transport == "ssh" {
-            let host = match self.require_ssh_host() {
-                Ok(host) => host,
-                Err(message) => {
-                    return PluginRun::failed(message);
-                }
-            };
-            let mut cmd = Command::new("ssh");
-            cmd.arg("-o")
-                .arg("BatchMode=yes")
-                .arg("-o")
-                .arg("ConnectTimeout=20")
-                .arg(&host)
-                .arg(&command);
-            run_process(cmd, on_log)
-        } else {
-            let vol3 = match self.vol3() {
-                Ok(path) => path,
-                Err(message) => {
-                    return PluginRun::failed(message);
-                }
-            };
-            let mut cmd = Command::new(&vol3);
-            cmd.arg("-f")
-                .arg(&self.dump)
-                .arg("-r")
-                .arg("json")
-                .arg("--cache-path")
-                .arg(self.cache_path())
-                .arg("-s")
-                .arg(self.symbol_path())
-                .arg(plugin);
-            for arg in extra {
-                cmd.arg(arg);
-            }
-            run_process(cmd, on_log)
-        };
-        match result {
-            Ok(run) => run,
-            Err(message) => PluginRun::failed(message),
+        let mut command = Command::new(self.vol3());
+        command.args(self.vol3_args(plugin, extra));
+        let Some(folder) = &self.body else { return self.finish(command, on_log) };
+        if let Err(error) = std::fs::create_dir_all(folder) {
+            return PluginRun::failed(format!("could not create {}: {error}", folder.display()));
         }
+        let mut run = self.finish(command, on_log);
+        // The body file is the result, so it is what the case stores.
+        let body = std::fs::read(folder.join("volatility.body")).unwrap_or_default();
+        run.stdout = String::from_utf8_lossy(&body).into_owned();
+        run.replaced = std::str::from_utf8(&body).is_err();
+        run.raw_stdout = body;
+        let _ = std::fs::remove_dir_all(folder);
+        run
     }
 
     fn run_vol2_args(&self, executable: &str, args: &[&str], on_log: impl FnMut(&str)) -> PluginRun {
-        let result = if self.transport == "ssh" {
-            let host = match self.require_ssh_host() {
-                Ok(host) => host,
-                Err(message) => {
-                    return PluginRun::failed(message);
-                }
-            };
-            let mut command = format!("\"{executable}\" -f \"{}\"", self.dump);
-            for arg in args {
-                command.push(' ');
-                command.push_str(arg);
-            }
-            let mut cmd = Command::new("ssh");
-            cmd.arg("-o")
-                .arg("BatchMode=yes")
-                .arg("-o")
-                .arg("ConnectTimeout=20")
-                .arg(&host)
-                .arg(&command);
-            run_process(cmd, on_log)
-        } else {
-            let mut cmd = Command::new(executable);
-            cmd.arg("-f").arg(&self.dump);
-            for arg in args {
-                cmd.arg(arg);
-            }
-            run_process(cmd, on_log)
-        };
-        match result {
-            Ok(run) => run,
-            Err(message) => PluginRun::failed(message),
-        }
+        let mut command = Command::new(executable);
+        command.arg("-f").arg(&self.dump).args(args);
+        self.finish(command, on_log)
+    }
+
+    fn finish(&self, command: Command, on_log: impl FnMut(&str)) -> PluginRun {
+        run_process(&self.case_dir, command, on_log).unwrap_or_else(PluginRun::failed)
     }
 }
 
-fn run_process(mut command: Command, on_log: impl FnMut(&str)) -> Result<PluginRun, String> {
+fn run_process(case_dir: &Path, mut command: Command, on_log: impl FnMut(&str)) -> Result<PluginRun, String> {
     // Without this, Windows Python writes the ANSI code page and drops characters.
     command
         .env("PYTHONIOENCODING", "utf-8")
@@ -1256,11 +1429,12 @@ fn run_process(mut command: Command, on_log: impl FnMut(&str)) -> Result<PluginR
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    stop::isolate(case_dir, &mut command);
     let mut child = command.spawn().map_err(|error| error.to_string())?;
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let captured = read_pipes(stdout, stderr, on_log);
-    let status = child.wait().map_err(|error| error.to_string())?;
+    let (captured, status) = stop::supervise(case_dir, child, || read_pipes(stdout, stderr, on_log))
+        .map_err(|error| error.to_string())?;
     Ok(PluginRun {
         plugin: String::new(),
         status: status.code().unwrap_or(-1),
@@ -1283,12 +1457,17 @@ pub fn ingest_local(case_dir: &Path, dump: &Path, replace: bool) -> Result<(), B
     let dump = &std::path::absolute(dump).unwrap_or_else(|_| dump.to_path_buf());
     let job = case.start_job("ingest", &format!("hash {}", dump.display()))?;
     let started = Instant::now();
-    let result = case.ingest_local_replacing(dump, replace);
+    let result = case.ingest_local_replacing(dump, replace, &|| stop::stopped(case.dir()));
+    let stopped = matches!(result, Err(CaseError::Image(ImageError::Stopped)));
     let (status, log) = match &result {
+        Err(_) if stopped => ("stopped", "Stopped. The case was not changed.".to_string()),
         Ok(image) => ("succeeded", format!("{} bytes\n{}", image.size, image.sha256)),
         Err(error) => ("failed", error.to_string()),
     };
     case.finish_job(job, status, &log, elapsed(started))?;
+    if stopped {
+        return Err(BridgeError::Stopped);
+    }
     result.map(|_| ()).map_err(BridgeError::from)
 }
 
@@ -1311,5 +1490,17 @@ mod tests {
         );
         assert_eq!(resolve_local_vol3(None, None), "vol");
         assert_eq!(resolve_local_vol3(Some("  ".into()), Some("  ".into())), "vol");
+    }
+
+    #[test]
+    fn features_name_what_is_missing() {
+        let help = "Volatility 3 Framework 2.28.2\n    timeliner.Timeliner\n    windows.filescan.FileScan  Scans for files\n    windows.windowstations.WindowStations\n    windows.malfind.Malfind\n    windows.vadinfo.VadInfo\n\nThe following plugins could not be loaded (use -vv to see why):\nvolatility3.plugins.windows.mftscan, volatility3.plugins.windows.registry.cachedump,\nvolatility3.plugins.windows.registry.hashdump";
+        let found = features(help);
+        let of = |label: &str| found.iter().find(|feature| feature.label == label).unwrap();
+        assert!(of("Files").available && of("Injections").available && of("Extra timeline events").available);
+        assert_eq!(of("Account hashes and secrets").note.as_deref(), Some("Needs pycryptodome"));
+        assert_eq!(of("File system events in the timeline").note.as_deref(), Some("Needs yara-python"));
+        // windowstations is a different plugin.
+        assert_eq!(of("Window titles").note.as_deref(), Some("This version does not have windows.windows"));
     }
 }

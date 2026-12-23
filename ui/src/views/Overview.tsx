@@ -3,7 +3,7 @@ import type { CaseBrief, ProcessRow, Snapshot, TraceState } from "../api";
 import { Empty, Facts, FlagChip } from "../components/ui";
 import { DATASETS, statusText } from "../lib/catalog";
 import { ago, bytes, count, duration, fileName } from "../lib/format";
-import { coverageTitle } from "./TableView";
+import { coverageTitle, partial } from "./TableView";
 import { suspicious, type EvidenceIndex, type Place } from "./tables";
 
 export function Overview({ snap, index, brief, trace, busy, needsVolatility, onImage, onRun, onJob, onSettings, onReprocess, onOpen, onTrace }: {
@@ -87,9 +87,9 @@ export function Overview({ snap, index, brief, trace, busy, needsVolatility, onI
           <thead><tr><th scope="col">Evidence</th><th scope="col">Result</th><th scope="col">Plugin</th><th scope="col">Last run</th><th scope="col">Took</th></tr></thead>
           <tbody>
             {snap.coverage.map((item) => (
-              <tr key={item.key} data-status={item.outdated ? "outdated" : item.status} title={coverageTitle(item)}>
+              <tr key={item.key} data-status={item.outdated || partial(item) ? "outdated" : item.status} title={coverageTitle(item)}>
                 <th scope="row">{DATASETS[item.key]?.label ?? item.key}</th>
-                <td><i aria-hidden="true" />{statusText(item)}{item.earlierRows && `, ${item.count.toLocaleString("en-US")} rows from an earlier run`}{item.outdated && ", older version"}</td>
+                <td><i aria-hidden="true" />{statusText(item)}{item.earlierRows && `, ${item.count.toLocaleString("en-US")} rows from an earlier run`}{item.outdated && ", older version"}{partial(item) && ", may be incomplete"}</td>
                 <td className="mono">{item.plugin}</td><td>{ago(item.lastRunAt)}</td><td>{duration(item.elapsedMs)}</td>
               </tr>
             ))}

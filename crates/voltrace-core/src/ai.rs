@@ -907,6 +907,11 @@ fn theory_from_node(node: &TraceNode, graph: &TraceGraph) -> TheoryItem {
             node.label
         ));
     }
+    if node.badges.iter().any(|b| {
+        matches!(b.as_str(), "REPLACED" | "DELETED FILE" | "DISGUISED" | "THREAD" | "LOGGING" | "HIDDEN SERVICE" | "HIDDEN DRIVER")
+    }) {
+        next_steps.push(format!("Compare the Tampering rows for {} with its memory ranges and injections", node.label));
+    }
     if next_steps.is_empty() {
         next_steps.push(format!("Open source evidence for {} and validate context", node.label));
         next_steps.push("Cross-check neighboring Trace edges before classifying as malicious".into());
@@ -916,6 +921,12 @@ fn theory_from_node(node: &TraceNode, graph: &TraceGraph) -> TheoryItem {
         Some("T1055".into())
     } else if node.badges.iter().any(|b| b == "HIDDEN") {
         Some("T1014".into())
+    } else if node.badges.iter().any(|b| b == "REPLACED") {
+        Some("T1055.012".into())
+    } else if node.badges.iter().any(|b| b == "DISGUISED") {
+        Some("T1036".into())
+    } else if node.badges.iter().any(|b| b == "LOGGING") {
+        Some("T1562.006".into())
     } else {
         None
     };

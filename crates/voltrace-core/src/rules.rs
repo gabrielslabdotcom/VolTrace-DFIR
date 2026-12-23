@@ -6,7 +6,7 @@ use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::case::{ConnectionRow, FindingRow, LdrModuleRow, ProcessRow};
+use crate::case::{ConnectionRow, DetectionRow, FindingRow, LdrModuleRow, ProcessRow};
 use crate::link::{has_exited, same_name};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,6 +128,13 @@ pub fn normalize_path(path: &str) -> String {
             text = format!(r"\windows{rest}");
         }
     }
+    for (variable, folder) in
+        [("%programfiles%", r"\program files"), ("%programfiles(x86)%", r"\program files (x86)")]
+    {
+        if let Some(rest) = text.strip_prefix(variable) {
+            text = format!("{folder}{rest}");
+        }
+    }
     if let Some(rest) = text.strip_prefix(r"\device\") {
         text = rest.find('\\').map(|at| rest[at..].to_string()).unwrap_or_default();
     }
@@ -216,30 +223,44 @@ pub fn repeated_singletons(processes: &[ProcessRow]) -> HashMap<String, usize> {
     counts
 }
 
-/// Processes whose 32-bit module list could not be read. Every 32-bit module
-/// then looks unlinked, so the absence means nothing.
-pub fn unreadable_wow64_lists(rows: &[LdrModuleRow]) -> HashSet<i64> {
-    let mut linked: HashMap<i64, bool> = HashMap::new();
+/// Processes whose module lists could not be read. Every module then looks
+/// unlinked, so the absence means nothing. This happens to the lists of 32-bit
+/// modules, and to all lists of suspended apps whose memory was paged out.
+pub fn unreadable_module_lists(rows: &[LdrModuleRow]) -> HashSet<i64> {
+    // A few unlinked modules can be real. A whole process of them is not.
+    const ENOUGH: usize = 5;
+    let mut wow64: HashMap<i64, bool> = HashMap::new();
+    let mut any: HashMap<i64, (usize, bool)> = HashMap::new();
     for row in rows {
         let Some(pid) = row.pid else { continue };
+        let listed = row.in_load == Some(true) || row.in_mem == Some(true);
+        let all = any.entry(pid).or_default();
+        all.0 += 1;
+        all.1 |= listed || row.in_init == Some(true);
         let path = normalize_path(row.mapped_path.as_deref().unwrap_or(""));
         if path.contains(r"\syswow64\") {
-            *linked.entry(pid).or_default() |= row.in_load == Some(true) || row.in_mem == Some(true);
+            *wow64.entry(pid).or_default() |= listed;
         }
     }
-    linked.into_iter().filter(|(_, linked)| !linked).map(|(pid, _)| pid).collect()
+    let wow64 = wow64.into_iter().filter(|(_, listed)| !listed).map(|(pid, _)| pid);
+    let any = any.into_iter().filter(|(_, (count, listed))| *count >= ENOUGH && !listed).map(|(pid, _)| pid);
+    wow64.chain(any).collect()
 }
 
 /// Judge one `ldrmodules` row.
-pub fn loader_flag(row: &LdrModuleRow, wow64_unreadable: bool) -> Option<Flag> {
+pub fn loader_flag(row: &LdrModuleRow, unreadable: bool) -> Option<Flag> {
     let (load, init, mem) = (row.in_load?, row.in_init?, row.in_mem?);
     let Some(mapped) = row.mapped_path.as_deref().filter(|path| !path.trim().is_empty()) else {
         return (load && mem).then(|| {
+            // Only the main program is missing from the initialization list.
+            if init {
+                return Flag::new("LOADER", "low", 0, "A listed DLL whose file name could not be read");
+            }
             Flag::new(
                 "LOADER",
                 "medium",
                 16,
-                "A listed module has no file behind it in memory, as in a replaced image",
+                "The main program has no file behind it in memory, as when it was replaced",
             )
         });
     };
@@ -254,7 +275,7 @@ pub fn loader_flag(row: &LdrModuleRow, wow64_unreadable: bool) -> Option<Flag> {
         return None;
     }
     if !load && !mem {
-        if wow64_unreadable && !init {
+        if unreadable && !init {
             return None;
         }
         let process = row.process.as_deref().unwrap_or("").to_ascii_lowercase();
@@ -268,7 +289,17 @@ pub fn loader_flag(row: &LdrModuleRow, wow64_unreadable: bool) -> Option<Flag> {
         }
         let system = [r"\system32\", r"\syswow64\", r"\winsxs\", r"\assembly\"]
             .iter()
-            .any(|dir| path.contains(dir));
+            .any(|dir| path.contains(dir))
+            || [
+                r"\windows\systemresources\",
+                r"\windows\systemapps\",
+                r"\windows\globalization\",
+                r"\windows\shellcomponents\",
+                r"\windows\shellexperiences\",
+            ]
+            .iter()
+            .any(|dir| path.starts_with(dir))
+            || (path.starts_with(r"\windows\fonts\") && [".fon", ".ttf", ".ttc"].iter().any(|end| file.ends_with(end)));
         return Some(if system {
             Flag::new(
                 "LOADER",
@@ -336,6 +367,78 @@ fn starts_with_mz(row: &FindingRow) -> bool {
     notes.contains("mz header") || bytes.eq_ignore_ascii_case("4d5a")
 }
 
+/// Judge one row from a detection plugin. `None` means it is known to be normal.
+pub fn detection_flag(row: &DetectionRow) -> Option<Flag> {
+    let main_program = row.path.as_deref().is_none_or(|path| {
+        let name = row.name.as_deref().unwrap_or("").to_ascii_lowercase();
+        same_name(&name, leaf(&normalize_path(path)))
+    });
+    let (label, severity, weight, reason) = match (row.kind.as_str(), row.finding.as_str()) {
+        ("hollowing", "base") => (
+            "REPLACED", "high", 35,
+            "The process points to a different main program than the one Windows started, as when it was replaced",
+        ),
+        ("hollowing", "program") => (
+            "REPLACED", "high", 35,
+            "The main program is not mapped the way Windows maps programs, as when it was replaced",
+        ),
+        ("hollowing", _) => (
+            "REPLACED", "medium", 15,
+            "A listed DLL is not mapped the way Windows maps DLLs. Security tools can cause this too",
+        ),
+        ("ghosting", "deleted") if main_program => (
+            "DELETED FILE", "high", 35,
+            "The program is running, but its file was set to be deleted, which hides it from disk scans",
+        ),
+        ("ghosting", "deleted") => (
+            "DELETED FILE", "medium", 15,
+            "A loaded file was set to be deleted. Installers and updaters do this too",
+        ),
+        ("ghosting", _) => (
+            "DELETED FILE", "medium", 20,
+            "Windows has no file for the main program. The file was removed, or this part of memory is damaged",
+        ),
+        ("masquerade", "name") => (
+            "DISGUISED", "high", 35,
+            "The process claims to be a different program than the one Windows started",
+        ),
+        ("masquerade", _) => (
+            "DISGUISED", "low", 0,
+            "The process gives a different folder than Windows recorded. Folder links and network drives do this too",
+        ),
+        ("threads", "other_program") => (
+            "THREAD", "medium", 25,
+            "A thread started in a second program mapped into the process",
+        ),
+        ("threads", "no_file") => (
+            "THREAD", "medium", 20,
+            "A thread started in memory with no file behind it, as injected code does. Some script engines do this too",
+        ),
+        ("threads", _) => (
+            "THREAD", "medium", 15,
+            "A thread started in memory that is not mapped the way Windows maps programs",
+        ),
+        ("etwpatch", "return") => (
+            "LOGGING", "high", 35,
+            "An event logging function returns at once, so the process can hide what it does",
+        ),
+        ("etwpatch", _) => (
+            "LOGGING", "medium", 15,
+            "An event logging function jumps to other code. Security tools do this too",
+        ),
+        ("svcdiff", _) => (
+            "HIDDEN SERVICE", "medium", 25,
+            "Found in memory but missing from the list of services. A service deleted earlier can look the same",
+        ),
+        ("drivermodule", "unknown") => (
+            "HIDDEN DRIVER", "medium", 25,
+            "The driver's code is outside every listed kernel module, as when a rootkit hides its module",
+        ),
+        _ => return None,
+    };
+    Some(Flag::new(label, severity, weight, reason))
+}
+
 /// Where the far end of a connection is.
 pub fn connection_scope(row: &ConnectionRow) -> &'static str {
     let state = row.state.as_deref().unwrap_or("").to_ascii_uppercase();
@@ -387,6 +490,7 @@ pub struct ProcessEvidence<'a> {
     pub findings: Vec<&'a FindingRow>,
     pub loader: Vec<&'a Flag>,
     pub connections: Vec<&'a str>,
+    pub detections: Vec<Flag>,
 }
 
 /// All flags for one process, most severe first.
@@ -442,6 +546,26 @@ pub fn process_flags(
             12 + count.min(3) as i32 * 4,
             format!("{count} loader mismatch{}. {}", if count == 1 { "" } else { "es" }, first.reason),
         ));
+    }
+    // One flag for each kind of tampering, with the most serious reason.
+    let mut detected: Vec<(Flag, i32)> = Vec::new();
+    for flag in evidence.detections.iter().filter(|flag| notable(flag)) {
+        match detected.iter_mut().find(|(known, _)| known.label == flag.label) {
+            Some((known, count)) => {
+                *count += 1;
+                if flag.weight > known.weight {
+                    *known = flag.clone();
+                }
+            }
+            None => detected.push((flag.clone(), 1)),
+        }
+    }
+    for (mut flag, count) in detected {
+        flag.weight += (count - 1).min(3) * 2;
+        if count > 1 {
+            flag.reason = format!("{count} signs. {}", flag.reason);
+        }
+        flags.push(flag);
     }
     let suspicious = !flags.is_empty();
     let public = evidence.connections.iter().filter(|scope| **scope == "public").count();
@@ -586,8 +710,23 @@ mod tests {
     fn a_wow64_list_that_was_read_is_still_judged() {
         let read = loader("app.exe", Some(r"\Windows\SysWOW64\kernel32.dll"), true, true, true);
         let unread = loader("app.exe", Some(r"\Windows\SysWOW64\kernel32.dll"), false, false, false);
-        assert!(unreadable_wow64_lists(&[read, unread.clone()]).is_empty());
-        assert!(unreadable_wow64_lists(&[unread]).contains(&10));
+        assert!(unreadable_module_lists(&[read, unread.clone()]).is_empty());
+        assert!(unreadable_module_lists(&[unread]).contains(&10));
+        // A suspended app: nothing at all is listed. One stray row is not enough.
+        let app = || loader("app.exe", Some(r"\Program Files\App\a.dll"), false, false, false);
+        assert!(unreadable_module_lists(&[app(), app(), app(), app(), app()]).contains(&10));
+        assert!(unreadable_module_lists(&[app()]).is_empty());
+    }
+
+    #[test]
+    fn windows_resources_and_unreadable_names_are_low() {
+        for path in [r"\Windows\SystemResources\shell32.dll.mun", r"\Windows\Fonts\vgasys.fon"] {
+            assert!(!notable(&loader_flag(&loader("a.exe", Some(path), false, false, false), false).unwrap()));
+        }
+        for path in [r"\Windows\Fonts\evil.dll", r"\Users\a\windows\systemapps\evil.dll"] {
+            assert!(notable(&loader_flag(&loader("a.exe", Some(path), false, false, false), false).unwrap()));
+        }
+        assert!(!notable(&loader_flag(&loader("a.exe", None, true, true, true), false).unwrap()));
     }
 
     #[test]

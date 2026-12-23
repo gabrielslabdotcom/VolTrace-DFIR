@@ -1,14 +1,15 @@
-import { useDeferredValue, useMemo, type RefObject } from "react";
+import { useDeferredValue, useMemo, useRef, type RefObject } from "react";
 import type { Coverage, ProcessRow, Snapshot } from "../api";
 import { DataTable, type Entry } from "../components/DataTable";
 import { Choice, Empty, Icon } from "../components/ui";
 import { DATASETS, combinedStatus, coverageFor, statusText } from "../lib/catalog";
 import { ago, count } from "../lib/format";
+import { rowText, termsOf } from "../lib/search";
 import { processTree, type AnySpec } from "./tables";
 
 export type Filter = { query: string; facet: string; tree: boolean };
 
-export function TableView({ spec, snap, entries, filter, onFilter, selected, onSelect, rowHeight, searchRef, onRun, onActivity, busy }: {
+export function TableView({ spec, snap, entries, filter, onFilter, selected, onSelect, rowHeight, searchRef, onRun, onActivity, onSave, busy }: {
   spec: AnySpec;
   snap: Snapshot;
   entries: Entry<unknown>[];
@@ -20,28 +21,18 @@ export function TableView({ spec, snap, entries, filter, onFilter, selected, onS
   searchRef: RefObject<HTMLInputElement>;
   onRun: () => void;
   onActivity: () => void;
+  onSave: (rows: Entry<unknown>[], filter: string) => void;
   busy: boolean;
 }) {
+  const order = useRef<Entry<unknown>[]>([]);
   const coverage = coverageFor(snap, spec.datasets);
   const query = useDeferredValue(filter.query);
   const facet = spec.facets?.find((item) => item.id === filter.facet) ?? spec.facets?.[0];
 
-  const text = useMemo(() => {
-    const cache = new WeakMap<object, string>();
-    return (row: unknown) => {
-      const known = cache.get(row as object);
-      if (known != null) return known;
-      const cells = [...spec.columns.map((column) => column.value(row)), ...(spec.search?.(row) ?? [])];
-      const made = cells.filter((cell) => cell != null).join("\n").toLowerCase();
-      cache.set(row as object, made);
-      return made;
-    };
-  }, [spec]);
-
   const matching = useMemo(() => {
-    const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
-    return terms.length ? entries.filter(({ row }) => terms.every((term) => text(row).includes(term))) : entries;
-  }, [entries, query, text]);
+    const terms = termsOf(query);
+    return terms.length ? entries.filter(({ row }) => terms.every((term) => rowText(spec, row).includes(term))) : entries;
+  }, [entries, query, spec]);
 
   const shown = useMemo(() => {
     const passed = facet ? matching.filter(({ row }) => facet.test(row)) : matching;
@@ -63,6 +54,7 @@ export function TableView({ spec, snap, entries, filter, onFilter, selected, onS
             <Icon name="search" />
             <input
               ref={searchRef} type="search" value={filter.query} placeholder="Filter rows" aria-label="Filter rows"
+              autoCorrect="off" autoCapitalize="off" spellCheck={false}
               onChange={(event) => onFilter({ query: event.target.value })}
             />
             <kbd>/</kbd>
@@ -77,6 +69,8 @@ export function TableView({ spec, snap, entries, filter, onFilter, selected, onS
           <span className="tally" role="status">
             {shown.length.toLocaleString("en-US")} of {count(entries.length, "row")}
           </span>
+          <button type="button" disabled={busy || !shown.length} title="Save these rows, in this order, with the run they came from"
+            onClick={() => onSave(order.current, [filter.query.trim(), facet && facet.id !== "all" ? facet.label : ""].filter(Boolean).join(" · "))}>Save CSV</button>
         </div>
       )}
       {entries.length === 0 ? <NoRows items={coverage} timeline={spec.view === "timeline"} onRun={onRun} busy={busy} /> : shown.length === 0 ? (
@@ -87,7 +81,7 @@ export function TableView({ spec, snap, entries, filter, onFilter, selected, onS
       ) : (
         <DataTable
           key={`${spec.view}${filter.tree}`} label={spec.view} columns={spec.columns} entries={shown} selected={selected}
-          onSelect={onSelect} rowHeight={rowHeight} sortable={!(spec.view === "processes" && filter.tree)} initialSort={spec.sort ?? null}
+          onSelect={onSelect} rowHeight={rowHeight} sortable={!(spec.view === "processes" && filter.tree)} initialSort={spec.sort ?? null} order={order}
         />
       )}
     </div>
@@ -97,27 +91,31 @@ export function TableView({ spec, snap, entries, filter, onFilter, selected, onS
 function CoverageLine({ items, onRun, onActivity, busy }: {
   items: Coverage[]; onRun: () => void; onActivity: () => void; busy: boolean;
 }) {
-  const failed = items.some((item) => item.status === "failed" || item.status === "interrupted");
+  const failed = items.some((item) => ["failed", "interrupted", "stopped", "unsupported"].includes(item.status));
   if (!items.length || items.every((item) => item.status === "not_run")) return null;
   return (
     <div className="coverage-line">
       {items.map((item) => (
-        <span key={item.key} data-status={item.outdated ? "outdated" : item.status} title={coverageTitle(item)}>
+        <span key={item.key} data-status={item.outdated || partial(item) ? "outdated" : item.status} title={coverageTitle(item)}>
           <i aria-hidden="true" />
           {DATASETS[item.key]?.label ?? item.key}: {statusText(item)}
           {item.earlierRows && `, showing ${item.count.toLocaleString("en-US")} from an earlier run`}
           {item.outdated && ", read by an older version"}
+          {partial(item) && ". netscan gave no rows on this image, so active and closed connections may be missing"}
         </span>
       ))}
       {failed && !busy && (
         <>
           <button type="button" className="link" onClick={onActivity}>See why</button>
-          <button type="button" className="link" onClick={onRun}>Run again</button>
+          {items.some((item) => ["failed", "interrupted", "stopped"].includes(item.status)) && <button type="button" className="link" onClick={onRun}>Run again</button>}
         </>
       )}
     </div>
   );
 }
+
+/** netstat stands in when netscan gives nothing, and it can see much less. */
+export const partial = (item: Coverage) => item.count > 0 && item.key === "network" && Boolean(item.plugin?.endsWith("netstat"));
 
 export function coverageTitle(item: Coverage): string {
   return [item.plugin, item.toolVersion, ago(item.lastRunAt)].filter(Boolean).join(" · ") || "This plugin has not been run";
@@ -130,7 +128,20 @@ function NoRows({ items, timeline, onRun, busy }: { items: Coverage[]; timeline:
   switch (combinedStatus(items)) {
     case "running": return <Empty title="Running"><p>Rows appear when the plugin finishes.</p></Empty>;
     case "empty": return <Empty title="None found"><p>The plugin ran and returned no rows.</p></Empty>;
-    case "failed": case "interrupted":
+    case "partly":
+      return (
+        <Empty title="None found so far">
+          <p>Some of these checks have not run, or do not support this image. The line above shows which.</p>
+          {items.some((item) => item.status === "not_run") && <button type="button" disabled={busy} onClick={onRun}>Choose plugins</button>}
+        </Empty>
+      );
+    case "unsupported":
+      return (
+        <Empty title="Not supported for this image">
+          <p>The plugin cannot read this version of Windows, so nothing was checked. This does not mean there is nothing to find.</p>
+        </Empty>
+      );
+    case "failed": case "interrupted": case "stopped":
       return (
         <Empty title="The plugin did not finish">
           <p>This does not mean there is nothing to find.</p>
