@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 824 824">
+  <defs>
+    <linearGradient id="g" gradientUnits="userSpaceOnUse" x1="350" y1="350" x2="674" y2="674">
+      <stop stop-color="#50e6da"/><stop offset="1" stop-color="#2b96de"/>
+    </linearGradient>
+  </defs>
+  <rect width="824" height="824" rx="185" fill="#14171b"/>
+  <!-- The outline of the G in logo.png, filled. -->
+  <path transform="translate(412 412) scale(1.62) translate(-512 -512)" fill="url(#g)"
+    d="M657 383A194 194 0 1 0 703 481H512V548H631A124 124 0 1 1 607 432Z"/>
+</svg>

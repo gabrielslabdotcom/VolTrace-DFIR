@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 824 824">
+  <rect width="824" height="824" rx="185" fill="#14171b"/>
+  <!-- The logo fills the middle 580 of its 1024 pixels. -->
+  <image href="logo.png" x="-218" y="-218" width="1260" height="1260"/>
+</svg>
