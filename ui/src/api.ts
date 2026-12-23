@@ -1,5 +1,38 @@
 import { invoke } from "@tauri-apps/api/core";
 
+export type Severity = "high" | "medium" | "low" | "info";
+
+/** Why the backend marked a row. `info` flags are facts, not suspicion. */
+export type Flag = { label: string; severity: Severity; reason: string; weight: number };
+
+/** The process a row belongs to. "candidate" means the match is uncertain. */
+export type ProcessLink = { id: string; confidence: "direct" | "candidate"; note?: string | null };
+
+export type CoverageStatus = "not_run" | "running" | "found" | "empty" | "failed" | "interrupted";
+
+export type Coverage = {
+  key: string;
+  status: CoverageStatus;
+  count: number;
+  earlierRows: boolean;
+  outdated: boolean;
+  plugin: string | null;
+  toolVersion: string | null;
+  runId: number | null;
+  lastRunAt: string | null;
+  elapsedMs: number | null;
+};
+
+export type TraceState = { state: "missing" | "current" | "stale"; newerRuns: number; reason: string | null };
+
+export type CaseStatus = {
+  revision: string;
+  busy: boolean;
+  running: JobRecord | null;
+  trace: TraceState;
+  lastError: string | null;
+};
+
 export type ImageRecord = {
   id: number;
   path: string;
@@ -36,6 +69,13 @@ export type ProcessRow = {
   source: string | null;
   rawJson: string | null;
   hidden: boolean;
+  observationId: string | null;
+  rowId: number | null;
+  flags: Flag[];
+  score: number;
+  commandLine: string | null;
+  exePath: string | null;
+  parentId: string | null;
 };
 
 export type ConnectionRow = {
@@ -51,6 +91,10 @@ export type ConnectionRow = {
   offset: string | null;
   source: string | null;
   rawJson: string | null;
+  observationId: string | null;
+  rowId: number | null;
+  link: ProcessLink | null;
+  scope: string | null;
 };
 
 export type FindingRow = {
@@ -63,6 +107,12 @@ export type FindingRow = {
   preview: string | null;
   source: string | null;
   rawJson: string | null;
+  disasm: string | null;
+  notes: string | null;
+  observationId: string | null;
+  rowId: number | null;
+  link: ProcessLink | null;
+  flags: Flag[];
 };
 
 export type CommandLineRow = {
@@ -71,6 +121,8 @@ export type CommandLineRow = {
   args: string | null;
   source: string | null;
   rawJson: string | null;
+  rowId: number | null;
+  link: ProcessLink | null;
 };
 
 export type ModuleRow = {
@@ -82,6 +134,7 @@ export type ModuleRow = {
   loadTime: string | null;
   source: string | null;
   rawJson: string | null;
+  rowId: number | null;
 };
 
 export type DllRow = {
@@ -94,6 +147,7 @@ export type DllRow = {
   loadTime: string | null;
   source: string | null;
   rawJson: string | null;
+  rowId: number | null;
 };
 
 export type TimelineRow = {
@@ -102,6 +156,9 @@ export type TimelineRow = {
   summary: string;
   pid: number | null;
   source: string | null;
+  sortAt: string | null;
+  meaning: string | null;
+  processId: string | null;
 };
 
 export type PersistenceRow = {
@@ -113,6 +170,10 @@ export type PersistenceRow = {
   at: string | null;
   source: string | null;
   rawJson: string | null;
+  atMeaning: string | null;
+  observationId: string | null;
+  rowId: number | null;
+  link: ProcessLink | null;
 };
 
 export type ConsoleTextRow = {
@@ -121,6 +182,8 @@ export type ConsoleTextRow = {
   kind: string;
   text: string;
   source: string | null;
+  observationId: string | null;
+  link: ProcessLink | null;
 };
 
 export type ClipboardRow = {
@@ -142,6 +205,7 @@ export type FileRow = {
   name: string | null;
   offset: string | null;
   source: string | null;
+  observationId: string | null;
 };
 
 export type WindowRow = {
@@ -150,6 +214,7 @@ export type WindowRow = {
   pid: number | null;
   offset: string | null;
   source: string | null;
+  link: ProcessLink | null;
 };
 
 export type LdrModuleRow = {
@@ -162,6 +227,10 @@ export type LdrModuleRow = {
   mappedPath: string | null;
   source: string | null;
   rawJson: string | null;
+  observationId: string | null;
+  rowId: number | null;
+  link: ProcessLink | null;
+  flags: Flag[];
 };
 
 export type VadRow = {
@@ -178,6 +247,7 @@ export type VadRow = {
   commitCharge: number | null;
   source: string | null;
   rawJson: string | null;
+  rowId: number | null;
 };
 
 export type Snapshot = {
@@ -189,7 +259,6 @@ export type Snapshot = {
   findings: FindingRow[];
   commandLines: CommandLineRow[];
   modules: ModuleRow[];
-  dlls: DllRow[];
   timeline: TimelineRow[];
   persistence: PersistenceRow[];
   consoleText: ConsoleTextRow[];
@@ -200,6 +269,8 @@ export type Snapshot = {
   ldrModules: LdrModuleRow[];
   hiddenScan: string | null;
   vol2Profile: string | null;
+  coverage: Coverage[];
+  vadPids: number[];
 };
 
 export type TraceNode = {
@@ -238,6 +309,7 @@ export type TraceGraph = {
   rulesetVersion?: string;
   imageSha256?: string;
   inputRunIds?: number[];
+  notes?: string[];
   nodes: TraceNode[];
   edges: TraceEdge[];
 };
@@ -281,6 +353,7 @@ export type EvidenceThread = {
   notes: string | null;
   createdAt: string;
   updatedAt: string;
+  disposition: string | null;
 };
 
 export type EvidenceThreadInput = {
@@ -450,7 +523,12 @@ export const api = {
   createCase: (parent: string, name: string) => invoke<string>("create_case", { parent, name }),
   revealPath: (path: string) => invoke<void>("reveal_path", { path }),
   snapshot: (dir: string) => invoke<Snapshot>("open_snapshot", { dir }),
-  ingestLocal: (dir: string, dump: string) => invoke<void>("begin_ingest_local", { dir, dump }),
+  status: (dir: string) => invoke<CaseStatus>("case_status", { dir }),
+  dismissError: (dir: string) => invoke<void>("dismiss_error", { dir }),
+  rawRow: (dir: string, dataset: string, rowId: number) => invoke<string | null>("raw_row", { dir, dataset, rowId }),
+  reprocess: (dir: string) => invoke<void>("begin_reprocess", { dir }),
+  ingestLocal: (dir: string, dump: string, replace: boolean) =>
+    invoke<void>("begin_ingest_local", { dir, dump, replace }),
   analyze: (dir: string, kind: string) => invoke<void>("begin_analysis", { dir, kind }),
   analyzeMany: (dir: string, kinds: string[]) => invoke<void>("begin_analysis_many", { dir, kinds }),
   analyzePid: (dir: string, kind: string, pid: number) => invoke<void>("begin_analysis_pid", { dir, kind, pid }),
@@ -493,6 +571,7 @@ export const api = {
     invoke<EvidenceThread>("start_evidence_thread", { dir, seedId, title: title ?? null }),
   setAnalystLabel: (dir: string, label: string) => invoke<void>("set_analyst_label", { dir, label }),
   getAiConfig: () => invoke<AiProviderConfig>("get_ai_config"),
+  hasAiKey: () => invoke<boolean>("has_ai_key"),
   setAiConfig: (config: AiProviderConfig) => invoke<void>("set_ai_config", { config }),
   testAi: (config?: AiProviderConfig) => invoke<string>("test_ai", { config: config ?? null }),
   previewAiRedaction: (dir: string, includeConsoleExcerpts: boolean) =>

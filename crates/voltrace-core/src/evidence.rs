@@ -14,8 +14,8 @@ use crate::case::{
 use crate::trace::app_version;
 
 pub const IDENTITY_VERSION: &str = "v1";
-pub const PARSER_VERSION: &str = "1";
-pub const RULESET_VERSION: &str = "1";
+pub const PARSER_VERSION: &str = "2";
+pub const RULESET_VERSION: &str = "2";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -282,6 +282,46 @@ pub fn window_locator(row: &WindowRow) -> String {
     )
 }
 
+fn row_id(image: &str, kind: &str, locator: &str, canonical: &serde_json::Value) -> String {
+    make_observation_id(image, kind, locator, &row_digest_json(canonical))
+}
+
+pub fn process_id(image: &str, row: &ProcessRow) -> String {
+    row_id(image, "process", &process_locator(row), &process_canonical(row))
+}
+
+pub fn connection_id(image: &str, row: &ConnectionRow) -> String {
+    row_id(image, "connection", &connection_locator(row), &connection_canonical(row))
+}
+
+pub fn finding_id(image: &str, row: &FindingRow) -> String {
+    row_id(image, "injection", &finding_locator(row), &finding_canonical(row))
+}
+
+pub fn loader_id(image: &str, row: &LdrModuleRow) -> String {
+    row_id(image, "loader", &ldr_locator(row), &ldr_canonical(row))
+}
+
+pub fn persistence_id(image: &str, row: &PersistenceRow, index: usize) -> String {
+    row_id(image, "persistence", &persistence_locator(row, index), &persistence_canonical(row))
+}
+
+pub fn console_id(image: &str, row: &ConsoleTextRow, index: usize) -> String {
+    row_id(image, "console", &console_locator(row, index), &console_canonical(row))
+}
+
+pub fn file_id(image: &str, row: &FileRow) -> String {
+    row_id(image, "file", &file_locator(row), &file_canonical(row))
+}
+
+/// One row ready to be stored as an observation.
+pub struct NewObservation {
+    pub locator: String,
+    pub canonical: serde_json::Value,
+    pub label: Option<String>,
+    pub pid: Option<i64>,
+}
+
 pub fn assertion_id(
     method: &str,
     ruleset_version: &str,
@@ -328,10 +368,9 @@ impl Case {
         if dest.exists() {
             return Ok(Some(dest));
         }
-        std::fs::copy(&src, &dest).map_err(|source| CaseError::Io {
-            path: dest.display().to_string(),
-            source,
-        })?;
+        // A plain copy would miss writes still in the WAL file.
+        self.conn()?
+            .execute("VACUUM INTO ?1", params![dest.display().to_string()])?;
         Ok(Some(dest))
     }
 
@@ -388,7 +427,7 @@ impl Case {
         run_id: i64,
         job_id: i64,
         plugin_slug: &str,
-        stdout: &str,
+        stdout: &[u8],
         stderr: &str,
     ) -> Result<(Option<SourceArtifact>, Option<SourceArtifact>), CaseError> {
         let dir = self.dir().join("jobs").join(job_id.to_string());
@@ -408,7 +447,7 @@ impl Case {
             out_art = Some(self.register_source_artifact(
                 run_id,
                 &rel,
-                &sha256_bytes(stdout.as_bytes()),
+                &sha256_bytes(stdout),
                 stdout.len() as u64,
                 Some("application/json"),
                 "stdout",
@@ -439,6 +478,44 @@ impl Case {
             let _ = std::fs::write(legacy, stdout);
         }
         Ok((out_art, err_art))
+    }
+
+    /// Record what actually ran, once it is known. A plugin can have more than
+    /// one name, and some runs use several plugins.
+    pub fn set_run_tool(
+        &self,
+        run_id: i64,
+        plugin: &str,
+        command: &str,
+        tool_version: Option<&str>,
+    ) -> Result<(), CaseError> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE analysis_runs SET plugin = ?1, command = ?2, tool_version = COALESCE(?3, tool_version)
+             WHERE id = ?4",
+            params![plugin, command, tool_version, run_id],
+        )?;
+        conn.execute(
+            "UPDATE jobs SET command = ?1 WHERE id = (SELECT job_id FROM analysis_runs WHERE id = ?2) AND kind != 'reprocess'",
+            params![command, run_id],
+        )?;
+        Ok(())
+    }
+
+    /// Read a stored artifact back, refusing it if the bytes have changed.
+    pub fn read_source_artifact(&self, artifact: &SourceArtifact) -> Result<Vec<u8>, CaseError> {
+        let path = self.dir().join(&artifact.relative_path);
+        let data = std::fs::read(&path).map_err(|source| CaseError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+        if sha256_bytes(&data) != artifact.sha256 {
+            return Err(CaseError::coded(
+                "artifact_changed",
+                format!("{} no longer matches its recorded hash", artifact.relative_path),
+            ));
+        }
+        Ok(data)
     }
 
     pub fn register_source_artifact(
@@ -477,58 +554,64 @@ impl Case {
         })
     }
 
-    pub fn upsert_observation(
+    /// Store observations in one transaction and link them to their source run.
+    pub fn store_observations(
         &self,
         kind: &str,
-        locator: &str,
-        canonical: &serde_json::Value,
-        label: Option<&str>,
-        pid: Option<i64>,
+        rows: impl IntoIterator<Item = NewObservation>,
         run_id: Option<i64>,
         artifact_id: Option<i64>,
-    ) -> Result<Observation, CaseError> {
+    ) -> Result<Vec<String>, CaseError> {
         let image = self.image_sha256()?;
-        let row_hash = row_digest_json(canonical);
-        let id = make_observation_id(&image, kind, locator, &row_hash);
-        let canonical_json = canonical.to_string();
         let created = Utc::now().to_rfc3339();
-        let conn = self.conn()?;
-        conn.execute(
-            "INSERT INTO observations(id, kind, locator, row_hash, canonical_json, first_run_id, label, pid, created_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-             ON CONFLICT(id) DO UPDATE SET
-               label = COALESCE(excluded.label, observations.label),
-               canonical_json = excluded.canonical_json,
-               row_hash = excluded.row_hash",
-            params![
-                id,
-                kind,
-                locator,
-                row_hash,
-                canonical_json,
-                run_id,
-                label,
-                pid,
-                created
-            ],
-        )?;
-        if let Some(run_id) = run_id {
-            conn.execute(
-                "INSERT OR IGNORE INTO observation_sources(observation_id, run_id, artifact_id)
-                 VALUES(?1, ?2, ?3)",
-                params![id, run_id, artifact_id],
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        let mut ids = Vec::new();
+        {
+            let mut insert = tx.prepare(
+                "INSERT INTO observations(id, kind, locator, row_hash, canonical_json, first_run_id, label, pid, created_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(id) DO UPDATE SET label = COALESCE(excluded.label, observations.label)",
             )?;
+            let mut source = tx.prepare(
+                "INSERT OR IGNORE INTO observation_sources(observation_id, run_id, artifact_id) VALUES(?1, ?2, ?3)",
+            )?;
+            for row in rows {
+                let row_hash = row_digest_json(&row.canonical);
+                let id = make_observation_id(&image, kind, &row.locator, &row_hash);
+                insert.execute(params![
+                    id,
+                    kind,
+                    row.locator,
+                    row_hash,
+                    row.canonical.to_string(),
+                    run_id,
+                    row.label,
+                    row.pid,
+                    created
+                ])?;
+                if let Some(run_id) = run_id {
+                    source.execute(params![id, run_id, artifact_id])?;
+                }
+                ids.push(id);
+            }
         }
-        Ok(Observation {
-            id,
-            kind: kind.into(),
-            locator: locator.into(),
-            row_hash,
-            canonical_json,
-            first_run_id: run_id,
-            label: label.map(|s| s.into()),
-            pid,
-            created_at: created,
+        tx.commit()?;
+        Ok(ids)
+    }
+
+    /// Newest succeeded run and artifact that produced an observation.
+    pub fn observation_source(&self, id: &str) -> Result<Option<(i64, Option<i64>)>, CaseError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT s.run_id, s.artifact_id FROM observation_sources s
+             JOIN analysis_runs r ON r.id = s.run_id
+             WHERE s.observation_id = ?1 ORDER BY r.outcome = 'succeeded' DESC, s.run_id DESC LIMIT 1",
+        )?;
+        let mut rows = stmt.query([id])?;
+        Ok(match rows.next()? {
+            Some(row) => Some((row.get(0)?, row.get(1)?)),
+            None => None,
         })
     }
 
@@ -631,26 +714,13 @@ impl Case {
         run_id: Option<i64>,
         artifact_id: Option<i64>,
     ) -> Result<Vec<String>, CaseError> {
-        let mut ids = Vec::new();
-        for row in rows {
-            let locator = process_locator(row);
-            let canonical = process_canonical(row);
-            let label = row
-                .name
-                .as_deref()
-                .map(|n| format!("{} ({})", n, row.pid.unwrap_or(0)));
-            let obs = self.upsert_observation(
-                "process",
-                &locator,
-                &canonical,
-                label.as_deref(),
-                row.pid,
-                run_id,
-                artifact_id,
-            )?;
-            ids.push(obs.id);
-        }
-        Ok(ids)
+        let rows = rows.iter().map(|row| NewObservation {
+            locator: process_locator(row),
+            canonical: process_canonical(row),
+            label: row.name.as_deref().map(|name| format!("{name} ({})", row.pid.unwrap_or(0))),
+            pid: row.pid,
+        });
+        self.store_observations("process", rows, run_id, artifact_id)
     }
 
     pub fn upsert_observations_for_findings(
@@ -659,24 +729,17 @@ impl Case {
         run_id: Option<i64>,
         artifact_id: Option<i64>,
     ) -> Result<Vec<String>, CaseError> {
-        let mut ids = Vec::new();
-        for row in rows {
-            let obs = self.upsert_observation(
-                "injection",
-                &finding_locator(row),
-                &finding_canonical(row),
-                Some(&format!(
-                    "Injection {} {}",
-                    row.process.as_deref().unwrap_or("process"),
-                    row.start_vpn.as_deref().unwrap_or("?")
-                )),
-                row.pid,
-                run_id,
-                artifact_id,
-            )?;
-            ids.push(obs.id);
-        }
-        Ok(ids)
+        let rows = rows.iter().map(|row| NewObservation {
+            locator: finding_locator(row),
+            canonical: finding_canonical(row),
+            label: Some(format!(
+                "Injection {} {}",
+                row.process.as_deref().unwrap_or("process"),
+                row.start_vpn.as_deref().unwrap_or("?")
+            )),
+            pid: row.pid,
+        });
+        self.store_observations("injection", rows, run_id, artifact_id)
     }
 
     pub fn upsert_observations_for_connections(
@@ -685,20 +748,13 @@ impl Case {
         run_id: Option<i64>,
         artifact_id: Option<i64>,
     ) -> Result<Vec<String>, CaseError> {
-        let mut ids = Vec::new();
-        for row in rows {
-            let obs = self.upsert_observation(
-                "connection",
-                &connection_locator(row),
-                &connection_canonical(row),
-                None,
-                row.pid,
-                run_id,
-                artifact_id,
-            )?;
-            ids.push(obs.id);
-        }
-        Ok(ids)
+        let rows = rows.iter().map(|row| NewObservation {
+            locator: connection_locator(row),
+            canonical: connection_canonical(row),
+            label: None,
+            pid: row.pid,
+        });
+        self.store_observations("connection", rows, run_id, artifact_id)
     }
 
     pub fn upsert_observations_for_ldr(
@@ -707,20 +763,13 @@ impl Case {
         run_id: Option<i64>,
         artifact_id: Option<i64>,
     ) -> Result<Vec<String>, CaseError> {
-        let mut ids = Vec::new();
-        for row in rows {
-            let obs = self.upsert_observation(
-                "loader",
-                &ldr_locator(row),
-                &ldr_canonical(row),
-                row.mapped_path.as_deref(),
-                row.pid,
-                run_id,
-                artifact_id,
-            )?;
-            ids.push(obs.id);
-        }
-        Ok(ids)
+        let rows = rows.iter().map(|row| NewObservation {
+            locator: ldr_locator(row),
+            canonical: ldr_canonical(row),
+            label: row.mapped_path.clone(),
+            pid: row.pid,
+        });
+        self.store_observations("loader", rows, run_id, artifact_id)
     }
 
     pub fn upsert_observations_for_persistence(
@@ -729,20 +778,13 @@ impl Case {
         run_id: Option<i64>,
         artifact_id: Option<i64>,
     ) -> Result<Vec<String>, CaseError> {
-        let mut ids = Vec::new();
-        for (i, row) in rows.iter().enumerate() {
-            let obs = self.upsert_observation(
-                "persistence",
-                &persistence_locator(row, i),
-                &persistence_canonical(row),
-                row.name.as_deref(),
-                row.pid,
-                run_id,
-                artifact_id,
-            )?;
-            ids.push(obs.id);
-        }
-        Ok(ids)
+        let rows = rows.iter().enumerate().map(|(index, row)| NewObservation {
+            locator: persistence_locator(row, index),
+            canonical: persistence_canonical(row),
+            label: row.name.clone(),
+            pid: row.pid,
+        });
+        self.store_observations("persistence", rows, run_id, artifact_id)
     }
 
     pub fn upsert_observations_for_console(
@@ -751,20 +793,13 @@ impl Case {
         run_id: Option<i64>,
         artifact_id: Option<i64>,
     ) -> Result<Vec<String>, CaseError> {
-        let mut ids = Vec::new();
-        for (i, row) in rows.iter().enumerate() {
-            let obs = self.upsert_observation(
-                "console",
-                &console_locator(row, i),
-                &console_canonical(row),
-                None,
-                row.pid,
-                run_id,
-                artifact_id,
-            )?;
-            ids.push(obs.id);
-        }
-        Ok(ids)
+        let rows = rows.iter().enumerate().map(|(index, row)| NewObservation {
+            locator: console_locator(row, index),
+            canonical: console_canonical(row),
+            label: None,
+            pid: row.pid,
+        });
+        self.store_observations("console", rows, run_id, artifact_id)
     }
 
     pub fn upsert_observations_for_files(
@@ -773,20 +808,13 @@ impl Case {
         run_id: Option<i64>,
         artifact_id: Option<i64>,
     ) -> Result<Vec<String>, CaseError> {
-        let mut ids = Vec::new();
-        for row in rows {
-            let obs = self.upsert_observation(
-                "file",
-                &file_locator(row),
-                &file_canonical(row),
-                row.name.as_deref(),
-                None,
-                run_id,
-                artifact_id,
-            )?;
-            ids.push(obs.id);
-        }
-        Ok(ids)
+        let rows = rows.iter().map(|row| NewObservation {
+            locator: file_locator(row),
+            canonical: file_canonical(row),
+            label: row.name.clone(),
+            pid: None,
+        });
+        self.store_observations("file", rows, run_id, artifact_id)
     }
 
     pub fn case_state_hash(&self) -> Result<String, CaseError> {
@@ -826,8 +854,7 @@ mod tests {
             create_time: Some("2024-01-01T00:00:00Z".into()),
             exit_time: None,
             source: Some("volatility3".into()),
-            raw_json: None,
-            hidden: false,
+            ..ProcessRow::default()
         };
         let loc = process_locator(&row);
         let digest = row_digest_json(&process_canonical(&row));
@@ -851,8 +878,7 @@ mod tests {
             create_time: Some("t1".into()),
             exit_time: None,
             source: None,
-            raw_json: None,
-            hidden: false,
+            ..ProcessRow::default()
         };
         let mut b = a.clone();
         b.offset = Some("0x2000".into());

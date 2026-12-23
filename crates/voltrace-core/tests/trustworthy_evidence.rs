@@ -37,8 +37,8 @@ fn sample_process(pid: i64, offset: &str, create: &str, name: &str) -> ProcessRo
         create_time: Some(create.into()),
         exit_time: None,
         source: Some("volatility3".into()),
-        raw_json: None,
         hidden: false,
+        ..ProcessRow::default()
     }
 }
 
@@ -81,7 +81,7 @@ fn graph_nodes_carry_provenance() {
         protection: Some("PAGE_EXECUTE_READWRITE".into()),
         preview: None,
         source: Some("volatility3".into()),
-        raw_json: None,
+        ..FindingRow::default()
     }])
     .unwrap();
     let (graph, _) = build_and_persist(&case).unwrap();

@@ -1,8 +1,12 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
-use voltrace_core::{read_pipes, Case, CaseError};
+use voltrace_core::{
+    address, data_dir, has_exited, read_pipes, AnalysisRun, Case, CaseError, CaseLock, ProcessRow,
+    SourceArtifact,
+};
 use thiserror::Error;
 
 use crate::parse::{self, ParseError};
@@ -15,7 +19,7 @@ pub enum BridgeError {
     Parse(#[from] ParseError),
     #[error("this case has no memory image yet")]
     NoImage,
-    #[error("another analysis job is already running")]
+    #[error("another job is already running on this case")]
     Busy,
     #[error("{0}")]
     Message(String),
@@ -83,10 +87,77 @@ struct Engine {
     ssh_host: Option<String>,
 }
 
+/// Finished plugin process.
 struct PluginRun {
+    /// Set once the output is stored, so an error can name the plugin.
+    plugin: String,
     status: i32,
     stdout: String,
+    raw_stdout: Vec<u8>,
     stderr: String,
+    /// Some output bytes were not valid UTF-8 and show as a replacement mark.
+    replaced: bool,
+}
+
+impl PluginRun {
+    fn failed(message: String) -> Self {
+        Self {
+            plugin: String::new(),
+            status: -1,
+            stdout: String::new(),
+            raw_stdout: Vec::new(),
+            stderr: message,
+            replaced: false,
+        }
+    }
+}
+
+/// Plugin output ready to be stored, either fresh or read back from the case.
+struct Output {
+    slug: String,
+    plugin: String,
+    text: String,
+    artifact: Option<SourceArtifact>,
+}
+
+impl Output {
+    fn source(&self) -> &'static str {
+        const VOLATILITY_2: &[&str] = &[
+            "clipboard", "sam", "lsa", "cached", "filescan", "timeliner", "wndscan", "shellbags", "connscan",
+        ];
+        if self.slug.starts_with("vol2_") || VOLATILITY_2.contains(&self.slug.as_str()) {
+            "volatility2"
+        } else {
+            "volatility3"
+        }
+    }
+
+    fn artifact_id(&self) -> Option<i64> {
+        self.artifact.as_ref().map(|artifact| artifact.id)
+    }
+}
+
+/// What `store` put into the case.
+struct Stored {
+    summary: String,
+    rows: usize,
+    /// Index of the output the rows came from.
+    from: usize,
+}
+
+/// One recorded run: a job for the analyst, an analysis run for provenance.
+struct Session<'a> {
+    case: &'a Case,
+    engine: Engine,
+    kind: &'a str,
+    job: i64,
+    run: i64,
+    started: Instant,
+    notes: Vec<String>,
+    commands: Vec<String>,
+    plugins: Vec<String>,
+    outputs: Vec<Output>,
+    last_status: i32,
 }
 
 pub fn run_job(case_dir: &Path, kind: JobKind) -> Result<(), BridgeError> {
@@ -94,16 +165,11 @@ pub fn run_job(case_dir: &Path, kind: JobKind) -> Result<(), BridgeError> {
 }
 
 pub fn run_job_with_pid(case_dir: &Path, kind: JobKind, pid: i64) -> Result<(), BridgeError> {
-    let case = Case::open(case_dir)?;
-    if case.job_running()? {
-        return Err(BridgeError::Busy);
-    }
+    let (case, _lock) = open_locked(case_dir)?;
+    check_image(&case)?;
     match kind {
-        JobKind::VadInfo => run_vadinfo(&case, pid),
-        _ => Err(BridgeError::Message(format!(
-            "{:?} does not take a process id",
-            kind
-        ))),
+        JobKind::VadInfo => run_vadinfo(&case, &[pid]),
+        _ => Err(BridgeError::Message(format!("{kind:?} does not take a process id"))),
     }
 }
 
@@ -111,62 +177,77 @@ pub fn run_selected(case_dir: &Path, kinds: &[JobKind]) -> Result<(), BridgeErro
     if kinds.is_empty() {
         return Err(BridgeError::Message("Select at least one plugin.".into()));
     }
+    // One lock covers the whole batch, so another job cannot slip in between.
+    let (case, _lock) = open_locked(case_dir)?;
+    check_image(&case)?;
+    all(kinds.iter().map(|kind| dispatch(&case, *kind)).collect())
+}
+
+fn open_locked(case_dir: &Path) -> Result<(Case, CaseLock), BridgeError> {
     let case = Case::open(case_dir)?;
-    if case.job_running()? {
-        return Err(BridgeError::Busy);
+    let lock = case.lock_for_jobs()?.ok_or(BridgeError::Busy)?;
+    Ok((case, lock))
+}
+
+/// Report every failure in a batch, not only the first.
+fn all(results: Vec<Result<(), BridgeError>>) -> Result<(), BridgeError> {
+    let mut errors: Vec<BridgeError> = results.into_iter().filter_map(Result::err).collect();
+    match errors.len() {
+        0 => Ok(()),
+        1 => Err(errors.remove(0)),
+        _ => Err(BridgeError::Message(
+            errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"),
+        )),
     }
-    let mut errors = Vec::new();
-    for kind in kinds {
-        if let Err(error) = dispatch(&case, *kind) {
-            errors.push(error.to_string());
-        }
+}
+
+/// Catch a dump that was moved, or changed since it was hashed.
+fn check_image(case: &Case) -> Result<(), BridgeError> {
+    let image = case.image()?.ok_or(BridgeError::NoImage)?;
+    if image.transport == "ssh" {
+        return Ok(());
     }
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(BridgeError::Message(errors.join("\n")))
+    let size = std::fs::metadata(&image.path)
+        .map_err(|error| BridgeError::Message(format!("Cannot read the memory image {}: {error}", image.path)))?
+        .len();
+    if size != image.size {
+        return Err(BridgeError::Message(format!(
+            "The memory image changed after it was hashed: {} bytes now, {} bytes before. Choose the image again.",
+            size, image.size
+        )));
     }
+    Ok(())
 }
 
 fn dispatch(case: &Case, kind: JobKind) -> Result<(), BridgeError> {
     match kind {
-        JobKind::Processes => run_processes(&case),
-        JobKind::Network => run_network(&case),
-        JobKind::Injections => run_injections(&case),
-        JobKind::Extended => {
-            let network = run_network(&case);
-            let injections = run_injections(&case);
-            network.and(injections)
-        }
-        JobKind::CommandLine => run_command_lines(&case),
-        JobKind::Modules => run_modules(&case),
-        JobKind::Dlls => run_dlls(&case),
-        JobKind::Persistence => {
-            let services = run_services(&case);
-            let tasks = run_tasks(&case);
-            let runs = run_keys(&case);
-            let userassist = run_userassist(&case);
-            let shimcache = run_shimcache(&case);
-            services.and(tasks).and(runs).and(userassist).and(shimcache)
-        }
-        JobKind::Consoles => run_consoles(&case),
-        JobKind::FillIn => {
-            let command_lines = run_command_lines(&case);
-            let modules = run_modules(&case);
-            let dlls = run_dlls(&case);
-            let _ = case.rebuild_timeline();
-            command_lines.and(modules).and(dlls)
-        }
-        JobKind::Clipboard => run_clipboard(case),
-        JobKind::Sam => run_account(case, "sam", "hashdump", "SAM hashes"),
-        JobKind::Lsa => run_account(case, "lsa", "lsadump", "LSA secrets"),
-        JobKind::Cached => run_account(case, "cached", "cachedump", "cached domain hashes"),
+        JobKind::Processes => run_processes(case),
+        JobKind::Network => run_network(case),
+        JobKind::Injections => run_injections(case),
+        JobKind::Extended => all(vec![run_network(case), run_injections(case), run_ldr_modules(case)]),
+        JobKind::CommandLine => run_command_lines(case),
+        JobKind::Modules => run_modules(case),
+        JobKind::Dlls => run_dlls(case),
+        JobKind::Persistence => all(vec![
+            run_vol3(case, "services", "svcscan", &["windows.svcscan"]),
+            run_vol3(case, "tasks", "tasks", &["windows.registry.scheduled_tasks"]),
+            run_keys(case),
+            run_vol3(case, "userassist", "userassist", &["windows.registry.userassist"]),
+            run_vol3(case, "shimcache", "shimcache", &["windows.shimcachemem"]),
+        ]),
+        JobKind::Consoles => run_consoles(case),
+        JobKind::FillIn => all(vec![run_command_lines(case), run_modules(case), run_dlls(case)]),
+        JobKind::Clipboard => run_vol2(case, "clipboard", "clipboard", true),
+        // Volatility 2.6 has no JSON output for hashdump.
+        JobKind::Sam => run_vol2(case, "sam", "hashdump", false),
+        JobKind::Lsa => run_vol2(case, "lsa", "lsadump", true),
+        JobKind::Cached => run_vol2(case, "cached", "cachedump", true),
         JobKind::SuggestProfile => run_suggest_profile(case),
         JobKind::Connscan => run_connscan(case),
-        JobKind::Filescan => run_filescan(case),
-        JobKind::Timeliner => run_timeliner(case),
-        JobKind::Wndscan => run_wndscan(case),
-        JobKind::Shellbags => run_shellbags(case),
+        JobKind::Filescan => run_vol2(case, "filescan", "filescan", true),
+        JobKind::Timeliner => run_vol2(case, "timeliner", "timeliner", true),
+        JobKind::Wndscan => run_vol2(case, "wndscan", "wndscan", true),
+        JobKind::Shellbags => run_vol2(case, "shellbags", "shellbags", true),
         JobKind::LdrModules => run_ldr_modules(case),
         JobKind::VadInfo => Err(BridgeError::Message(
             "VAD detail needs a process. Select a process and load VADs.".into(),
@@ -174,250 +255,359 @@ fn dispatch(case: &Case, kind: JobKind) -> Result<(), BridgeError> {
     }
 }
 
-fn run_processes(case: &Case) -> Result<(), BridgeError> {
+/// Run plugins and store their rows as one recorded unit. Whatever happens
+/// inside `collect`, the job and the run end in a final state. A failure
+/// leaves the rows from the previous run in place.
+fn record<'a>(
+    case: &'a Case,
+    kind: &'a str,
+    plugin: &str,
+    collect: impl FnOnce(&mut Session<'a>) -> Result<(), BridgeError>,
+) -> Result<(), BridgeError> {
     let engine = engine(case)?;
-    let started = Instant::now();
-    let command = engine
-        .command("windows.pslist", &[])
-        .map_err(BridgeError::Message)?;
-    let job = case.start_job("processes", &command)?;
-    let run_id = case.begin_analysis_run(Some(job), "processes", Some("windows.pslist"), Some(&command), None)?;
-    let info = engine.run("windows.info", &[], |log| {
-        let _ = case.update_job_log(job, log);
-    });
-    if info.status == 0 {
-        if let Ok(Some(banner)) = parse::parse_banner(&info.stdout) {
-            case.set_os_banner(&banner)?;
-        }
-    }
-
-    let pslist = engine.run("windows.pslist", &[], |log| {
-        let _ = case.update_job_log(job, log);
-    });
-    let (stdout_art, _) =
-        case.persist_plugin_artifacts(run_id, job, "pslist", &pslist.stdout, &pslist.stderr)?;
-
-    if pslist.status == 0 {
-        match parse::parse_processes(&pslist.stdout, "volatility3") {
-            Ok(rows) if !rows.is_empty() => {
-                case.replace_processes(&rows)?;
-                let art_id = stdout_art.as_ref().map(|a| a.id);
-                let _ = case.upsert_observations_for_processes(&rows, Some(run_id), art_id);
-                record_hidden(case, &engine);
-                let _ = case.rebuild_timeline();
-                let ms = elapsed(started);
-                case.finish_job(
-                    job,
-                    "succeeded",
-                    &format!(
-                        "{}\n\n{} processes from Volatility 3",
-                        pslist.stderr.trim(),
-                        rows.len()
-                    ),
-                    ms,
-                )?;
-                case.finish_analysis_run(run_id, "succeeded", Some(0), Some(ms))?;
-                let _ = case.append_audit(
-                    "analysis_run",
-                    Some(&format!("run:{run_id}")),
-                    None,
-                    stdout_art.as_ref().map(|a| a.sha256.as_str()),
-                    "succeeded",
-                    Some(&serde_json::json!({ "kind": "processes", "count": rows.len() })),
-                );
-                let _ = run_command_lines(case);
-                return Ok(());
-            }
-            Ok(_) => {}
-            Err(error) => {
-                if !parse::symbol_failure(&pslist.stderr, pslist.status) && pslist.status == 0 {
-                    case.finish_job(job, "failed", &error.to_string(), elapsed(started))?;
-                    return Err(error.into());
-                }
-            }
-        }
-    }
-
-    if !parse::symbol_failure(&pslist.stderr, pslist.status) && pslist.status != 0 {
-        let log = if vol2_invoked_as_vol3(&pslist.stderr, &pslist.stdout) {
-            "That executable is Volatility 2. Choose vol.exe for Volatility 3. Put volatility.exe under Choose Volatility 2.".into()
-        } else {
-            format!(
-                "Volatility 3 exited {}.\n{}\n{}",
-                pslist.status,
-                pslist.stderr.trim(),
-                pslist.stdout.trim()
-            )
-        };
-        let ms = elapsed(started);
-        case.finish_job(job, "failed", &log, ms)?;
-        case.finish_analysis_run(run_id, "failed", Some(pslist.status), Some(ms))?;
-        return Err(BridgeError::Message(log));
-    }
-
-    let Some(profile) = case.meta("vol2_profile")?.filter(|value| !value.trim().is_empty()) else {
-        let log = format!(
-            "Volatility 3 did not return a process list.\n{}",
-            pslist.stderr.trim()
-        );
-        case.finish_job(job, "failed", &log, elapsed(started))?;
-        return Err(BridgeError::Message(log));
-    };
-    let Some(executable) = engine.vol2_executable() else {
-        let log = format!(
-            "Volatility 3 did not return a process list.\n{}\n\nChoose Volatility 2 before falling back.",
-            pslist.stderr.trim()
-        );
-        case.finish_job(job, "failed", &log, elapsed(started))?;
-        return Err(BridgeError::Message(log));
-    };
-    let fallback = engine.run_vol2_plugin(&executable, "pslist", &profile);
-    let log = format!(
-        "Volatility 3 did not return a process list.\n{}\n\nFell back to Volatility 2.6.\n{}",
-        pslist.stderr.trim(),
-        fallback.stderr.trim()
-    );
-    if fallback.status != 0 {
-        case.finish_job(job, "failed", &log, elapsed(started))?;
-        return Err(BridgeError::Message(log));
-    }
-    let rows = parse::parse_processes(&fallback.stdout, "volatility2")?;
-    case.replace_processes(&rows)?;
-    record_hidden(case, &engine);
-    let _ = case.rebuild_timeline();
-    if case.image()?.and_then(|image| image.os_banner).is_none() {
-        case.set_os_banner(&format!("Windows profile {profile} (Volatility 2.6 fallback)"))?;
-    }
-    case.finish_job(
+    let job = case.start_job(kind, plugin)?;
+    let run = case.begin_analysis_run(Some(job), kind, Some(plugin), None, None)?;
+    let mut session = Session {
+        case,
+        engine,
+        kind,
         job,
-        "succeeded",
-        &format!("{log}\n\n{} processes from Volatility 2.6", rows.len()),
-        elapsed(started),
+        run,
+        started: Instant::now(),
+        notes: Vec::new(),
+        commands: Vec::new(),
+        plugins: Vec::new(),
+        outputs: Vec::new(),
+        last_status: 0,
+    };
+    let stored = collect(&mut session).and_then(|_| store(case, kind, run, &session.outputs));
+    let ms = elapsed(session.started);
+    let (outcome, exit) = match &stored {
+        Ok(_) => ("succeeded", 0),
+        Err(BridgeError::Parse(_)) => ("parse_failed", session.last_status),
+        Err(_) => ("failed", session.last_status),
+    };
+    let mut detail = serde_json::json!({ "kind": kind, "plugin": session.plugins.join(" + ") });
+    let mut sha256 = None;
+    match &stored {
+        Ok(stored) => {
+            session.notes.push(stored.summary.clone());
+            detail["count"] = stored.rows.into();
+            sha256 = session
+                .outputs
+                .get(stored.from)
+                .and_then(|output| output.artifact.as_ref())
+                .map(|artifact| artifact.sha256.clone());
+        }
+        Err(error) => session.notes.push(error.to_string()),
+    }
+    // Finish the run first. The UI reloads when the job count changes.
+    case.finish_analysis_run(run, outcome, Some(exit), Some(ms))?;
+    let status = if stored.is_ok() { "succeeded" } else { "failed" };
+    case.finish_job(job, status, &session.notes.join("\n\n"), ms)?;
+    case.append_audit(
+        "analysis_run",
+        Some(&format!("run:{run}")),
+        None,
+        sha256.as_deref(),
+        outcome,
+        Some(&detail),
     )?;
+    stored.map(|_| ())
+}
+
+impl Session<'_> {
+    /// Run a Volatility 3 plugin. `names` lists its current name first, then
+    /// older names for older Volatility versions.
+    fn vol3(&mut self, slug: &str, names: &[&str], extra: &[&str]) -> Result<PluginRun, BridgeError> {
+        let mut last = None;
+        for (index, name) in names.iter().enumerate() {
+            let command = self.engine.command(name, extra).map_err(BridgeError::Message)?;
+            let (case, job, before) = (self.case, self.job, self.notes.join("\n\n"));
+            let run = self.engine.run(name, extra, |log| {
+                let _ = case.update_job_log(job, &format!("{before}\n\n{log}"));
+            });
+            let missing = parse::plugin_missing(&run.stderr, run.status);
+            if missing && index + 1 < names.len() {
+                continue;
+            }
+            last = Some(self.keep(slug, name, command, run)?);
+            break;
+        }
+        last.ok_or_else(|| BridgeError::Message("no plugin name given".into()))
+    }
+
+    fn vol2(&mut self, slug: &str, plugin: &str, json: bool) -> Result<PluginRun, BridgeError> {
+        let (executable, profile) = require_vol2(self.case, &self.engine)?;
+        let profile = format!("--profile={profile}");
+        let mut args = vec![profile.as_str(), plugin];
+        if json {
+            args.push("--output=json");
+        }
+        self.vol2_args(slug, plugin, &executable, &args)
+    }
+
+    fn vol2_args(
+        &mut self,
+        slug: &str,
+        plugin: &str,
+        executable: &str,
+        args: &[&str],
+    ) -> Result<PluginRun, BridgeError> {
+        let command = format!("\"{executable}\" -f \"{}\" {}", self.engine.dump, args.join(" "));
+        let (case, job) = (self.case, self.job);
+        let mut run = self.engine.run_vol2_args(executable, args, |log| {
+            let _ = case.update_job_log(job, log);
+        });
+        // Volatility 2 can report an error and still exit with 0.
+        let errors = format!("{}\n{}", run.stderr, run.stdout);
+        if run.status == 0
+            && (errors.contains("No suitable address space mapping found") || errors.contains("ERROR   :"))
+        {
+            run.status = 1;
+        }
+        self.keep(slug, plugin, command, run)
+    }
+
+    /// Save the raw output and record the command, whether or not it worked.
+    fn keep(
+        &mut self,
+        slug: &str,
+        plugin: &str,
+        command: String,
+        mut run: PluginRun,
+    ) -> Result<PluginRun, BridgeError> {
+        run.plugin = plugin.to_string();
+        self.last_status = run.status;
+        self.commands.push(command);
+        self.plugins.push(plugin.to_string());
+        self.plugins.dedup();
+        let version = parse::tool_version(&run.stdout).or_else(|| parse::tool_version(&run.stderr));
+        self.case.set_run_tool(
+            self.run,
+            &self.plugins.join(" + "),
+            &self.commands.join("\n"),
+            version.as_deref(),
+        )?;
+        let (artifact, _) =
+            self.case.persist_plugin_artifacts(self.run, self.job, slug, &run.raw_stdout, &run.stderr)?;
+        if !run.stderr.trim().is_empty() {
+            self.notes.push(run.stderr.trim().to_string());
+        }
+        if run.replaced {
+            self.notes.push(format!(
+                "Warning: {plugin} printed bytes that are not valid text. They show as \u{fffd}. The stored output is unchanged."
+            ));
+        }
+        if run.status == 0 {
+            self.outputs.push(Output {
+                slug: slug.into(),
+                plugin: plugin.into(),
+                text: run.stdout.clone(),
+                artifact,
+            });
+        }
+        Ok(run)
+    }
+}
+
+/// Turn a non-zero exit into an error that says what went wrong.
+fn succeeded(run: PluginRun) -> Result<PluginRun, BridgeError> {
+    if run.status == 0 {
+        return Ok(run);
+    }
+    if vol2_invoked_as_vol3(&run.stderr, &run.stdout) {
+        return Err(BridgeError::Message(
+            "That executable is Volatility 2. Choose a Volatility 3 executable for Volatility 3, and set this one as Volatility 2."
+                .into(),
+        ));
+    }
+    // The full output is in the job log. The end of it usually names the cause.
+    let output = if run.stderr.trim().is_empty() { &run.stdout } else { &run.stderr };
+    let lines: Vec<&str> = output.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    let cause = lines[lines.len().saturating_sub(3)..].join("\n");
+    if run.status == -1 {
+        return Err(BridgeError::Message(format!("{}: {cause}", run.plugin)));
+    }
+    Err(BridgeError::Message(format!("{} failed (exit status {}). {cause}", run.plugin, run.status)))
+}
+
+fn run_vol3(case: &Case, kind: &str, slug: &str, names: &[&str]) -> Result<(), BridgeError> {
+    record(case, kind, names[0], |session| {
+        succeeded(session.vol3(slug, names, &[])?)?;
+        Ok(())
+    })
+}
+
+fn run_vol2(case: &Case, kind: &str, plugin: &str, json: bool) -> Result<(), BridgeError> {
+    record(case, kind, plugin, |session| {
+        succeeded(session.vol2(session.kind, plugin, json)?)?;
+        Ok(())
+    })
+}
+
+fn run_processes(case: &Case) -> Result<(), BridgeError> {
+    record(case, "processes", "windows.pslist", |session| {
+        // The OS details are useful but not needed for a process list.
+        session.vol3("info", &["windows.info"], &[])?;
+        let listed = session.vol3("pslist", &["windows.pslist"], &[])?;
+        let usable = listed.status == 0
+            && parse::parse_processes(&listed.stdout, "volatility3").is_ok_and(|rows| !rows.is_empty());
+        if usable {
+            return Ok(());
+        }
+        // Volatility 2 can read images that Volatility 3 has no symbols for.
+        let no_symbols = listed.status == 0 || parse::symbol_failure(&listed.stderr, listed.status);
+        if !no_symbols || require_vol2(case, &session.engine).is_err() {
+            succeeded(listed)?;
+            return Err(BridgeError::Message("Volatility 3 did not return a process list.".into()));
+        }
+        session.outputs.retain(|output| output.slug != "pslist");
+        session.notes.push("Volatility 3 did not return a process list. Trying Volatility 2.".into());
+        succeeded(session.vol2("vol2_pslist", "pslist", true)?)?;
+        Ok(())
+    })?;
+    // Both add to the process list, but the list is good without them. Each
+    // one records its own failure.
+    let _ = run_psxview(case);
     let _ = run_command_lines(case);
     Ok(())
 }
 
-fn record_hidden(case: &Case, engine: &Engine) {
-    let run = engine.run("windows.psxview", &[], |_| {});
-    let _ = std::fs::write(case.dir().join("jobs").join("psxview.json"), &run.stdout);
-    if run.status != 0 {
-        let _ = case.set_meta("hidden_scan", "unavailable");
-        return;
-    }
-    match parse::parse_hidden_processes(&run.stdout, "volatility3") {
-        Ok(rows) => {
-            let _ = case.apply_hidden(&rows);
+fn run_psxview(case: &Case) -> Result<(), BridgeError> {
+    let result = record(case, "psxview", "windows.malware.psxview", |session| {
+        let names = ["windows.malware.psxview", "windows.psxview"];
+        let run = succeeded(session.vol3("psxview", &names, &[])?)?;
+        // psxview has no parent or start time, so read those from psscan.
+        if !parse::parse_hidden_processes(&run.stdout, "volatility3")?.is_empty() {
+            session.vol3("psscan", &["windows.psscan"], &[])?;
         }
-        Err(_) => {
-            let _ = case.set_meta("hidden_scan", "unavailable");
-        }
+        Ok(())
+    });
+    if result.is_err() {
+        case.set_meta("hidden_scan", "unavailable")?;
     }
+    result
 }
 
 fn run_network(case: &Case) -> Result<(), BridgeError> {
-    if let Some(profile) = vol2_profile(case)? {
-        if legacy_profile(&profile) {
-            return run_connscan(case);
+    if vol2_profile(case)?.is_some_and(|profile| legacy_profile(&profile)) {
+        return run_connscan(case);
+    }
+    record(case, "network", "windows.netscan", |session| {
+        let scan = session.vol3("netscan", &["windows.netscan"], &[])?;
+        let rows = parse::parse_connections(&scan.stdout, "volatility3");
+        if scan.status == 0 && rows?.is_empty() {
+            session.notes.push("netscan found nothing. Trying netstat.".into());
+        } else if scan.status == 0 {
+            return Ok(());
         }
-    }
-    let engine = engine(case)?;
-    let started = Instant::now();
-    let job = case.start_job(
-        "network",
-        &engine
-            .command("windows.netscan", &[])
-            .map_err(BridgeError::Message)?,
-    )?;
-    let netscan = engine.run("windows.netscan", &[], |log| {
-        let _ = case.update_job_log(job, log);
-    });
-    if !netscan.stdout.is_empty() {
-        let _ = std::fs::write(case.dir().join("jobs").join("netscan.json"), &netscan.stdout);
-    }
-    let mut notes = Vec::new();
-    let mut rows = Vec::new();
-    let mut saw_success = false;
-    if netscan.status == 0 {
-        saw_success = true;
-        match parse::parse_connections(&netscan.stdout, "volatility3") {
-            Ok(found) => {
-                notes.push(format!("netscan returned {} connections", found.len()));
-                rows = found;
-            }
-            Err(error) => {
-                if !netscan.stdout.trim().is_empty() {
-                    case.finish_job(job, "failed", &error.to_string(), elapsed(started))?;
-                    return Err(error.into());
-                }
-                notes.push("netscan returned no rows".into());
-            }
+        let stat = session.vol3("netstat", &["windows.netstat"], &[])?;
+        if scan.status != 0 && stat.status != 0 {
+            return all(vec![succeeded(scan).map(drop), succeeded(stat).map(drop)]);
         }
-    } else {
-        notes.push(format!("netscan exited {}", netscan.status));
+        Ok(())
+    })
+}
+
+fn run_connscan(case: &Case) -> Result<(), BridgeError> {
+    record(case, "network", "connscan", |session| {
+        succeeded(session.vol2("connscan", "connscan", true)?)?;
+        Ok(())
+    })
+}
+
+fn run_injections(case: &Case) -> Result<(), BridgeError> {
+    run_vol3(case, "injections", "malfind", &["windows.malware.malfind", "windows.malfind"])?;
+    let mut pids: Vec<i64> = case.list_findings()?.iter().filter_map(|row| row.pid).collect();
+    pids.sort_unstable();
+    pids.dedup();
+    if !pids.is_empty() {
+        let _ = run_vadinfo(case, &pids);
     }
-    if rows.is_empty() {
-        let netstat = engine.run("windows.netstat", &[], |log| {
-            let _ = case.update_job_log(job, log);
-        });
-        if !netstat.stdout.is_empty() {
-            let _ = std::fs::write(case.dir().join("jobs").join("netstat.json"), &netstat.stdout);
-        }
-        if netstat.status == 0 {
-            saw_success = true;
-            match parse::parse_connections(&netstat.stdout, "volatility3") {
-                Ok(found) => {
-                    notes.push(format!("netstat returned {} connections", found.len()));
-                    rows = found;
-                }
-                Err(error) => {
-                    if !netstat.stdout.trim().is_empty() {
-                        case.finish_job(job, "failed", &error.to_string(), elapsed(started))?;
-                        return Err(error.into());
-                    }
-                    notes.push("netstat returned no rows".into());
-                }
-            }
-        } else {
-            notes.push(format!("netstat exited {}", netstat.status));
-        }
-    }
-    if rows.is_empty() {
-        if let (Some(executable), Some(profile)) = (engine.vol2_executable(), vol2_profile(case)?) {
-            let connscan = engine.run_vol2_plugin(&executable, "connscan", &profile);
-            if !connscan.stdout.is_empty() {
-                let _ = std::fs::write(case.dir().join("jobs").join("connscan.json"), &connscan.stdout);
-            }
-            if connscan.status == 0 {
-                saw_success = true;
-                match parse::connections_from_output(&connscan.stdout, "volatility2") {
-                    Ok(found) => {
-                        notes.push(format!("connscan returned {} connections", found.len()));
-                        rows = found;
-                    }
-                    Err(error) => {
-                        notes.push(error.to_string());
-                    }
-                }
-            } else {
-                notes.push(format!("connscan exited {}", connscan.status));
-            }
-        }
-    }
-    if !saw_success && rows.is_empty() {
-        let log = notes.join("\n");
-        case.finish_job(job, "failed", &log, elapsed(started))?;
-        return Err(BridgeError::Message(log));
-    }
-    case.replace_connections(&rows)?;
-    let _ = case.rebuild_timeline();
-    case.finish_job(
-        job,
-        "succeeded",
-        &format!("{}\n\n{} connections", notes.join("\n"), rows.len()),
-        elapsed(started),
-    )?;
     Ok(())
+}
+
+fn run_ldr_modules(case: &Case) -> Result<(), BridgeError> {
+    let names = ["windows.malware.ldrmodules", "windows.ldrmodules"];
+    run_vol3(case, "ldrmodules", "ldrmodules", &names)
+}
+
+fn run_vadinfo(case: &Case, pids: &[i64]) -> Result<(), BridgeError> {
+    let pids: Vec<String> = pids.iter().map(ToString::to_string).collect();
+    let mut extra = vec!["--pid"];
+    extra.extend(pids.iter().map(String::as_str));
+    record(case, "vadinfo", "windows.vadinfo", |session| {
+        succeeded(session.vol3("vadinfo", &["windows.vadinfo"], &extra)?)?;
+        Ok(())
+    })
+}
+
+fn run_command_lines(case: &Case) -> Result<(), BridgeError> {
+    run_vol3(case, "cmdline", "cmdline", &["windows.cmdline"])
+}
+
+fn run_modules(case: &Case) -> Result<(), BridgeError> {
+    run_vol3(case, "modules", "modules", &["windows.modules"])
+}
+
+fn run_dlls(case: &Case) -> Result<(), BridgeError> {
+    run_vol3(case, "dlls", "dlllist", &["windows.dlllist"])
+}
+
+/// Autorun keys. The machine hive is mounted as SOFTWARE, so its paths have no
+/// `Software\` prefix. 32-bit programs on 64-bit Windows use WOW6432Node.
+const RUN_KEYS: &[(&str, &str)] = &[
+    ("runkeys_user_run", r"Software\Microsoft\Windows\CurrentVersion\Run"),
+    ("runkeys_user_runonce", r"Software\Microsoft\Windows\CurrentVersion\RunOnce"),
+    ("runkeys_machine_run", r"Microsoft\Windows\CurrentVersion\Run"),
+    ("runkeys_machine_runonce", r"Microsoft\Windows\CurrentVersion\RunOnce"),
+    ("runkeys_wow64_run", r"WOW6432Node\Microsoft\Windows\CurrentVersion\Run"),
+    ("runkeys_wow64_runonce", r"WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnce"),
+];
+
+fn run_keys(case: &Case) -> Result<(), BridgeError> {
+    record(case, "runkeys", "windows.registry.printkey", |session| {
+        for (slug, key) in RUN_KEYS {
+            succeeded(session.vol3(slug, &["windows.registry.printkey"], &["--key", key])?)?;
+        }
+        Ok(())
+    })
+}
+
+fn run_consoles(case: &Case) -> Result<(), BridgeError> {
+    record(case, "consoles", "windows.cmdscan + windows.consoles", |session| {
+        if require_vol2(case, &session.engine).is_ok() {
+            succeeded(session.vol2("vol2_consoles", "consoles", false)?)?;
+            return Ok(());
+        }
+        for (slug, plugin) in [("cmdscan", "windows.cmdscan"), ("consoles", "windows.consoles")] {
+            let run = session.vol3(slug, &[plugin], &[])?;
+            if console_absent(&run.stderr) {
+                session.notes.push(format!("{plugin} found no console host."));
+                session.outputs.retain(|output| output.slug != slug);
+                continue;
+            }
+            succeeded(run)?;
+        }
+        Ok(())
+    })
+}
+
+fn run_suggest_profile(case: &Case) -> Result<(), BridgeError> {
+    record(case, "suggest", "imageinfo", |session| {
+        let executable = session
+            .engine
+            .vol2_executable()
+            .ok_or_else(|| BridgeError::Message("Choose Volatility 2 in Settings.".into()))?;
+        succeeded(session.vol2_args("vol2_imageinfo", "imageinfo", &executable, &["imageinfo"])?)?;
+        Ok(())
+    })
+}
+
+fn console_absent(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("no conhost") || lower.contains("unable to find a valid conhost")
 }
 
 fn vol2_invoked_as_vol3(stderr: &str, stdout: &str) -> bool {
@@ -439,702 +629,419 @@ fn vol2_profile(case: &Case) -> Result<Option<String>, BridgeError> {
 fn require_vol2(case: &Case, engine: &Engine) -> Result<(String, String), BridgeError> {
     let executable = engine
         .vol2_executable()
-        .ok_or_else(|| BridgeError::Message("Choose Volatility 2.".into()))?;
+        .ok_or_else(|| BridgeError::Message("Choose Volatility 2 in Settings.".into()))?;
     let profile = vol2_profile(case)?.ok_or_else(|| {
-        BridgeError::Message("Choose a Volatility 2 profile for this image.".into())
+        BridgeError::Message("Choose a Volatility 2 profile for this image in Settings.".into())
     })?;
     Ok((executable, profile))
 }
 
-fn run_clipboard(case: &Case) -> Result<(), BridgeError> {
-    let engine = engine(case)?;
-    let (executable, profile) = require_vol2(case, &engine)?;
-    let started = Instant::now();
-    let command = format!("\"{executable}\" -f \"{}\" --profile={profile} clipboard --output=json", engine.dump);
-    let job = case.start_job("clipboard", &command)?;
-    let run = engine.run_vol2_plugin(&executable, "clipboard", &profile);
-    if !run.stdout.is_empty() {
-        let _ = std::fs::write(case.dir().join("jobs").join("clipboard.json"), &run.stdout);
-    }
-    if run.status != 0 {
-        let log = format!("Volatility 2 exited {}.\n{}\n{}", run.status, run.stderr.trim(), run.stdout.trim());
-        case.finish_job(job, "failed", &log, elapsed(started))?;
-        return Err(BridgeError::Message(log));
-    }
-    let rows = parse::parse_clipboard(&run.stdout, "volatility2")?;
-    case.replace_clipboard(&rows)?;
-    let summary = if rows.is_empty() {
-        "clipboard was empty or already gone".to_string()
-    } else {
-        format!("{} clipboard rows", rows.len())
-    };
-    case.finish_job(job, "succeeded", &format!("{}\n\n{summary}", run.stderr.trim()), elapsed(started))?;
-    Ok(())
-}
-
-fn run_account(case: &Case, kind: &str, plugin: &str, label: &str) -> Result<(), BridgeError> {
-    let engine = engine(case)?;
-    let (executable, profile) = require_vol2(case, &engine)?;
-    let started = Instant::now();
-    let text_hashdump = plugin == "hashdump";
-    let command = if text_hashdump {
-        format!("\"{executable}\" -f \"{}\" --profile={profile} {plugin}", engine.dump)
-    } else {
-        format!(
-            "\"{executable}\" -f \"{}\" --profile={profile} {plugin} --output=json",
-            engine.dump
-        )
-    };
-    let job = case.start_job(kind, &command)?;
-    let profile_arg = format!("--profile={profile}");
-    let run = if text_hashdump {
-        engine.run_vol2_args(&executable, &[&profile_arg, plugin])
-    } else {
-        engine.run_vol2_plugin(&executable, plugin, &profile)
-    };
-    if !run.stdout.is_empty() {
-        let _ = std::fs::write(case.dir().join("jobs").join(format!("{kind}.json")), &run.stdout);
-    }
-    if run.status != 0 {
-        let log = format!("Volatility 2 exited {}.\n{}\n{}", run.status, run.stderr.trim(), run.stdout.trim());
-        case.finish_job(job, "failed", &log, elapsed(started))?;
-        return Err(BridgeError::Message(log));
-    }
-    let rows = match plugin {
-        "hashdump" => parse::parse_hashdump(&run.stdout, "volatility2")?,
-        "lsadump" => parse::parse_lsadump(&run.stdout, "volatility2")?,
-        _ => parse::parse_cachedump(&run.stdout, "volatility2")?,
-    };
-    if rows.is_empty() {
-        let log = format!("{label} came back empty.\n{}", run.stderr.trim());
-        case.finish_job(job, "failed", &log, elapsed(started))?;
-        return Err(BridgeError::Message(log));
-    }
-    case.replace_accounts(kind, &rows)?;
-    case.finish_job(
-        job,
-        "succeeded",
-        &format!("{}\n\n{} {label}", run.stderr.trim(), rows.len()),
-        elapsed(started),
-    )?;
-    Ok(())
-}
-
-fn run_connscan(case: &Case) -> Result<(), BridgeError> {
-    let engine = engine(case)?;
-    let (executable, profile) = require_vol2(case, &engine)?;
-    let started = Instant::now();
-    let command = format!("\"{executable}\" -f \"{}\" --profile={profile} connscan --output=json", engine.dump);
-    let job = case.start_job("connscan", &command)?;
-    let run = engine.run_vol2_plugin(&executable, "connscan", &profile);
-    if !run.stdout.is_empty() {
-        let _ = std::fs::write(case.dir().join("jobs").join("connscan.json"), &run.stdout);
-    }
-    if run.status != 0 {
-        let log = format!("Volatility 2 exited {}.\n{}\n{}", run.status, run.stderr.trim(), run.stdout.trim());
-        case.finish_job(job, "failed", &log, elapsed(started))?;
-        return Err(BridgeError::Message(log));
-    }
-    let rows = parse::connections_from_output(&run.stdout, "volatility2")?;
-    case.replace_connections(&rows)?;
-    let _ = case.rebuild_timeline();
-    case.finish_job(
-        job,
-        "succeeded",
-        &format!("{}\n\n{} connections", run.stderr.trim(), rows.len()),
-        elapsed(started),
-    )?;
-    Ok(())
-}
-
-fn run_filescan(case: &Case) -> Result<(), BridgeError> {
-    let engine = engine(case)?;
-    let (executable, profile) = require_vol2(case, &engine)?;
-    let started = Instant::now();
-    let command = format!("\"{executable}\" -f \"{}\" --profile={profile} filescan --output=json", engine.dump);
-    let job = case.start_job("filescan", &command)?;
-    let run = engine.run_vol2_plugin(&executable, "filescan", &profile);
-    if !run.stdout.is_empty() {
-        let _ = std::fs::write(case.dir().join("jobs").join("filescan.json"), &run.stdout);
-    }
-    if run.status != 0 {
-        let log = format!("Volatility 2 exited {}.\n{}\n{}", run.status, run.stderr.trim(), run.stdout.trim());
-        case.finish_job(job, "failed", &log, elapsed(started))?;
-        return Err(BridgeError::Message(log));
-    }
-    let rows = parse::parse_files(&run.stdout, "volatility2")?;
-    case.replace_files(&rows)?;
-    case.finish_job(
-        job,
-        "succeeded",
-        &format!("{}\n\n{} files", run.stderr.trim(), rows.len()),
-        elapsed(started),
-    )?;
-    Ok(())
-}
-
-fn run_timeliner(case: &Case) -> Result<(), BridgeError> {
-    let engine = engine(case)?;
-    let (executable, profile) = require_vol2(case, &engine)?;
-    let started = Instant::now();
-    let command = format!("\"{executable}\" -f \"{}\" --profile={profile} timeliner --output=json", engine.dump);
-    let job = case.start_job("timeliner", &command)?;
-    let run = engine.run_vol2_plugin(&executable, "timeliner", &profile);
-    if !run.stdout.is_empty() {
-        let _ = std::fs::write(case.dir().join("jobs").join("timeliner.json"), &run.stdout);
-    }
-    if run.status != 0 {
-        let log = format!("Volatility 2 exited {}.\n{}\n{}", run.status, run.stderr.trim(), run.stdout.trim());
-        case.finish_job(job, "failed", &log, elapsed(started))?;
-        return Err(BridgeError::Message(log));
-    }
-    let rows = parse::parse_timeliner(&run.stdout, "volatility2")?;
-    case.replace_timeliner(&rows)?;
-    case.finish_job(
-        job,
-        "succeeded",
-        &format!("{}\n\n{} timeline rows", run.stderr.trim(), rows.len()),
-        elapsed(started),
-    )?;
-    Ok(())
-}
-
-fn run_wndscan(case: &Case) -> Result<(), BridgeError> {
-    let engine = engine(case)?;
-    let (executable, profile) = require_vol2(case, &engine)?;
-    let started = Instant::now();
-    let command = format!("\"{executable}\" -f \"{}\" --profile={profile} wndscan --output=json", engine.dump);
-    let job = case.start_job("wndscan", &command)?;
-    let run = engine.run_vol2_plugin(&executable, "wndscan", &profile);
-    if !run.stdout.is_empty() {
-        let _ = std::fs::write(case.dir().join("jobs").join("wndscan.json"), &run.stdout);
-    }
-    if run.status != 0 {
-        let log = format!("Volatility 2 exited {}.\n{}\n{}", run.status, run.stderr.trim(), run.stdout.trim());
-        case.finish_job(job, "failed", &log, elapsed(started))?;
-        return Err(BridgeError::Message(log));
-    }
-    let rows = parse::parse_windows(&run.stdout, "volatility2")?;
-    case.replace_windows(&rows)?;
-    case.finish_job(
-        job,
-        "succeeded",
-        &format!("{}\n\n{} windows", run.stderr.trim(), rows.len()),
-        elapsed(started),
-    )?;
-    Ok(())
-}
-
-fn run_shellbags(case: &Case) -> Result<(), BridgeError> {
-    let engine = engine(case)?;
-    let (executable, profile) = require_vol2(case, &engine)?;
-    let started = Instant::now();
-    let command = format!(
-        "\"{executable}\" -f \"{}\" --profile={profile} shellbags --output=json",
-        engine.dump
-    );
-    let job = case.start_job("shellbags", &command)?;
-    let run = engine.run_vol2_plugin(&executable, "shellbags", &profile);
-    if !run.stdout.is_empty() {
-        let _ = std::fs::write(case.dir().join("jobs").join("shellbags.json"), &run.stdout);
-    }
-    if run.status != 0 {
-        let log = format!(
-            "Volatility 2 exited {}.\n{}\n{}",
-            run.status,
-            run.stderr.trim(),
-            run.stdout.trim()
-        );
-        case.finish_job(job, "failed", &log, elapsed(started))?;
-        return Err(BridgeError::Message(log));
-    }
-    let rows = parse::parse_shellbags(&run.stdout, "volatility2")?;
-    case.replace_persistence("shellbag", &rows)?;
-    let summary = if rows.is_empty() {
-        "no shellbags stored".to_string()
-    } else {
-        format!("{} shellbags", rows.len())
-    };
-    case.finish_job(
-        job,
-        "succeeded",
-        &format!("{}\n\n{summary}", run.stderr.trim()),
-        elapsed(started),
-    )?;
-    Ok(())
-}
-
-fn run_suggest_profile(case: &Case) -> Result<(), BridgeError> {
-    let engine = engine(case)?;
-    let executable = engine
-        .vol2_executable()
-        .ok_or_else(|| BridgeError::Message("Choose Volatility 2.".into()))?;
-    let started = Instant::now();
-    let command = format!("\"{executable}\" -f \"{}\" imageinfo", engine.dump);
-    let job = case.start_job("suggest", &command)?;
-    let run = engine.run_vol2_args(&executable, &["imageinfo"]);
-    let body = format!("{}\n{}", run.stdout.trim(), run.stderr.trim());
-    let suggested: Vec<String> = body
-        .lines()
-        .filter(|line| line.to_ascii_lowercase().contains("suggested profile"))
-        .map(str::to_string)
-        .collect();
-    let log = if suggested.is_empty() {
-        body
-    } else {
-        format!("{}\n\n{}", suggested.join("\n"), body)
-    };
-    if run.status != 0 && run.stdout.trim().is_empty() {
-        case.finish_job(job, "failed", &log, elapsed(started))?;
-        return Err(BridgeError::Message(log));
-    }
-    case.finish_job(job, "succeeded", &log, elapsed(started))?;
-    Ok(())
-}
-
-fn run_injections(case: &Case) -> Result<(), BridgeError> {
-    run_simple(case, "injections", "windows.malfind", &[], |stdout| {
-        let rows = parse::parse_findings(stdout, "volatility3")?;
-        case.replace_findings(&rows)?;
-        let mut pids = rows
-            .iter()
-            .filter_map(|row| row.pid)
-            .collect::<Vec<_>>();
-        pids.sort_unstable();
-        pids.dedup();
-        for pid in pids {
-            let _ = run_vadinfo(case, pid);
-        }
-        Ok(format!("{} suspicious regions", rows.len()))
-    })
-}
-
-fn run_ldr_modules(case: &Case) -> Result<(), BridgeError> {
-    run_simple(case, "ldrmodules", "windows.ldrmodules", &[], |stdout| {
-        let rows = parse::parse_ldr_modules(stdout, "volatility3")?;
-        case.replace_ldr_modules(&rows)?;
-        Ok(format!("{} loader modules", rows.len()))
-    })
-}
-
-fn run_vadinfo(case: &Case, pid: i64) -> Result<(), BridgeError> {
-    let engine = engine(case)?;
-    let pid_arg = pid.to_string();
-    let command = engine
-        .command("windows.vadinfo", &["--pid", &pid_arg])
-        .map_err(BridgeError::Message)?;
-    let job = case.start_job("vadinfo", &command)?;
-    let started = Instant::now();
-    let run = engine.run("windows.vadinfo", &["--pid", &pid_arg], |log| {
-        let _ = case.update_job_log(job, log);
-    });
-    if !run.stdout.is_empty() {
-        let _ = std::fs::write(
-            case.dir().join("jobs").join(format!("vadinfo.{pid}.json")),
-            &run.stdout,
-        );
-    }
-    if run.status != 0 {
-        let log = format!(
-            "Volatility 3 exited {}.\n{}\n{}",
-            run.status,
-            run.stderr.trim(),
-            run.stdout.trim()
-        );
-        case.finish_job(job, "failed", &log, elapsed(started))?;
-        return Err(BridgeError::Message(log));
-    }
-    match parse::parse_vads(&run.stdout, "volatility3") {
-        Ok(rows) => {
-            case.replace_vads_for_pid(pid, &rows)?;
-            case.finish_job(
-                job,
-                "succeeded",
-                &format!("{}\n\n{} VAD ranges for PID {pid}", run.stderr.trim(), rows.len()),
-                elapsed(started),
-            )?;
-            Ok(())
-        }
-        Err(error) => {
-            case.finish_job(job, "failed", &error.to_string(), elapsed(started))?;
-            Err(error.into())
-        }
-    }
-}
-
-fn run_command_lines(case: &Case) -> Result<(), BridgeError> {
-    run_simple(case, "cmdline", "windows.cmdline", &[], |stdout| {
-        let rows = nonempty(parse::parse_command_lines(stdout, "volatility3")?, "command lines")?;
-        case.replace_command_lines(&rows)?;
-        Ok(format!("{} command lines", rows.len()))
-    })
-}
-
-fn run_consoles(case: &Case) -> Result<(), BridgeError> {
-    let engine = engine(case)?;
-    if let Some(profile) = vol2_profile(case)? {
-        return run_consoles_vol2(case, &engine, &profile);
-    }
-    run_consoles_vol3(case, &engine)
-}
-
-fn run_consoles_vol2(case: &Case, engine: &Engine, profile: &str) -> Result<(), BridgeError> {
-    let executable = engine
-        .vol2_executable()
-        .ok_or_else(|| BridgeError::Message("Choose Volatility 2.".into()))?;
-    let started = Instant::now();
-    let command = format!(
-        "\"{executable}\" -f \"{}\" --profile={profile} consoles",
-        engine.dump
-    );
-    let job = case.start_job("consoles", &command)?;
-    let profile_arg = format!("--profile={profile}");
-    let run = engine.run_vol2_args(&executable, &[&profile_arg, "consoles"]);
-    if !run.stdout.is_empty() {
-        let _ = std::fs::write(case.dir().join("jobs").join("consoles.txt"), &run.stdout);
-    }
-    if run.status != 0 {
-        let log = format!(
-            "Volatility 2 exited {}.\n{}\n{}",
-            run.status,
-            run.stderr.trim(),
-            run.stdout.trim()
-        );
-        case.finish_job(job, "failed", &log, elapsed(started))?;
-        return Err(BridgeError::Message(log));
-    }
-    let rows = parse::parse_consoles_text(&run.stdout, "volatility2")?;
-    case.replace_console_text(&rows)?;
-    let summary = if rows.is_empty() {
-        "no console history".to_string()
-    } else {
-        format!("{} console rows", rows.len())
-    };
-    case.finish_job(
-        job,
-        "succeeded",
-        &format!("{}\n\n{summary}", run.stderr.trim()),
-        elapsed(started),
-    )?;
-    Ok(())
-}
-
-fn run_consoles_vol3(case: &Case, engine: &Engine) -> Result<(), BridgeError> {
-    let command = format!(
-        "{} && {}",
-        engine
-            .command("windows.cmdscan", &[])
-            .map_err(BridgeError::Message)?,
-        engine
-            .command("windows.consoles", &[])
-            .map_err(BridgeError::Message)?
-    );
-    let job = case.start_job("consoles", &command)?;
-    let started = Instant::now();
-    let mut rows = Vec::new();
-    let mut notes = Vec::new();
-    for (kind, plugin) in [("cmdscan", "windows.cmdscan"), ("consoles", "windows.consoles")] {
-        let run = engine.run(plugin, &[], |log| {
-            let _ = case.update_job_log(job, log);
-        });
-        if !run.stdout.is_empty() {
-            let _ = std::fs::write(case.dir().join("jobs").join(artifact_name(kind)), &run.stdout);
-        }
-        if console_absent(&run.stderr) {
-            notes.push(format!("{plugin} found no console host"));
-            continue;
-        }
-        if run.status != 0 {
-            let log = format!(
-                "Volatility 3 exited {}.\n{}\n{}",
-                run.status,
-                run.stderr.trim(),
-                run.stdout.trim()
-            );
-            case.finish_job(job, "failed", &log, elapsed(started))?;
-            return Err(BridgeError::Message(log));
-        }
-        match parse::parse_console_text(&run.stdout, "volatility3") {
-            Ok(found) => {
-                notes.push(format!("{plugin} returned {} rows", found.len()));
-                rows.extend(found);
+/// Parse plugin output and replace the rows of one dataset. Fresh runs and
+/// reprocessing both end here, so they cannot disagree.
+///
+/// Everything is parsed before anything is replaced.
+fn store(case: &Case, kind: &str, run: i64, outputs: &[Output]) -> Result<Stored, BridgeError> {
+    let first = outputs.first();
+    let text = first.map(|output| output.text.as_str()).unwrap_or("");
+    let source = first.map(Output::source).unwrap_or("volatility3");
+    let artifact = first.and_then(Output::artifact_id);
+    let run_id = Some(run);
+    let mut from = 0;
+    let (count, label) = match kind {
+        "processes" => {
+            from = outputs
+                .iter()
+                .position(|output| output.slug.ends_with("pslist"))
+                .ok_or_else(|| BridgeError::Message("There is no process list output.".into()))?;
+            let output = &outputs[from];
+            let rows = parse::parse_processes(&output.text, output.source())?;
+            if rows.is_empty() {
+                // Every image has processes, so this is a failed read.
+                return Err(BridgeError::Message("Volatility returned no processes.".into()));
             }
-            Err(error) => {
-                case.finish_job(job, "failed", &error.to_string(), elapsed(started))?;
-                return Err(error.into());
+            let info = outputs.iter().find(|output| output.slug == "info");
+            if let Some(Ok(Some(banner))) = info.map(|output| parse::parse_banner(&output.text)) {
+                case.set_os_banner(&banner)?;
+            } else if case.image()?.is_some_and(|image| image.os_banner.is_none()) {
+                if let Some(profile) = vol2_profile(case)? {
+                    case.set_os_banner(&format!("Windows profile {profile} (Volatility 2)"))?;
+                }
             }
+            case.replace_processes(&rows)?;
+            // Hidden rows were part of the replaced table and need a new check.
+            case.set_meta("hidden_scan", "unavailable")?;
+            case.record_dataset("psxview", None, None, 0)?;
+            case.upsert_observations_for_processes(&rows, run_id, output.artifact_id())?;
+            (rows.len(), "processes")
         }
-    }
-    case.replace_console_text(&rows)?;
-    case.finish_job(
-        job,
-        "succeeded",
-        &format!("{}\n\n{} console rows", notes.join("\n"), rows.len()),
-        elapsed(started),
-    )?;
-    Ok(())
-}
-
-fn console_absent(stderr: &str) -> bool {
-    let lower = stderr.to_ascii_lowercase();
-    lower.contains("no conhost") || lower.contains("unable to find a valid conhost")
-}
-
-fn run_modules(case: &Case) -> Result<(), BridgeError> {
-    run_simple(case, "modules", "windows.modules", &[], |stdout| {
-        let rows = nonempty(parse::parse_modules(stdout, "volatility3")?, "kernel modules")?;
-        case.replace_modules(&rows)?;
-        let _ = case.rebuild_timeline();
-        Ok(format!("{} kernel modules", rows.len()))
-    })
-}
-
-fn run_dlls(case: &Case) -> Result<(), BridgeError> {
-    run_simple(case, "dlls", "windows.dlllist", &[], |stdout| {
-        let rows = nonempty(parse::parse_dlls(stdout, "volatility3")?, "DLLs")?;
-        case.replace_dlls(&rows)?;
-        let _ = case.rebuild_timeline();
-        Ok(format!("{} DLLs", rows.len()))
-    })
-}
-
-fn run_services(case: &Case) -> Result<(), BridgeError> {
-    run_simple(case, "services", "windows.svcscan", &[], |stdout| {
-        let rows = nonempty(parse::parse_services(stdout, "volatility3")?, "services")?;
-        case.replace_persistence("service", &rows)?;
-        Ok(format!("{} services", rows.len()))
-    })
-}
-
-fn run_tasks(case: &Case) -> Result<(), BridgeError> {
-    run_simple(
-        case,
-        "tasks",
-        "windows.registry.scheduled_tasks",
-        &[],
-        |stdout| {
-            let rows = nonempty(parse::parse_tasks(stdout, "volatility3")?, "scheduled tasks")?;
-            case.replace_persistence("task", &rows)?;
-            Ok(format!("{} scheduled tasks", rows.len()))
-        },
-    )
-}
-
-fn run_keys(case: &Case) -> Result<(), BridgeError> {
-    run_simple(
-        case,
-        "runkeys",
-        "windows.registry.printkey",
-        &["--key", r"Software\Microsoft\Windows\CurrentVersion\Run"],
-        |stdout| {
-            let rows = nonempty(parse::parse_run_keys(stdout, "volatility3")?, "Run keys")?;
+        "psxview" => {
+            let mut hidden = parse::parse_hidden_processes(text, source)?;
+            if let Some(scan) = outputs.iter().find(|output| output.slug == "psscan") {
+                let scanned = parse::parse_processes(&scan.text, source)?;
+                hidden = hidden.into_iter().map(|row| with_scan_details(row, &scanned)).collect();
+            }
+            let added = case.apply_hidden(&hidden)?;
+            case.upsert_observations_for_processes(&added, run_id, artifact)?;
+            (added.len(), "hidden processes")
+        }
+        "network" => {
+            // netstat runs only when netscan failed or found nothing.
+            let mut rows = Vec::new();
+            for (index, output) in outputs.iter().enumerate() {
+                rows = parse::connections_from_output(&output.text, output.source())?;
+                from = index;
+                if !rows.is_empty() {
+                    break;
+                }
+            }
+            case.replace_connections(&rows)?;
+            let artifact = outputs.get(from).and_then(Output::artifact_id);
+            case.upsert_observations_for_connections(&rows, run_id, artifact)?;
+            (rows.len(), "connections")
+        }
+        "injections" => {
+            let rows = parse::parse_findings(text, source)?;
+            case.replace_findings(&rows)?;
+            case.upsert_observations_for_findings(&rows, run_id, artifact)?;
+            (rows.len(), "suspicious memory regions")
+        }
+        "vadinfo" => {
+            let rows = parse::parse_vads(text, source)?;
+            let mut by_pid: HashMap<i64, Vec<_>> = HashMap::new();
+            for row in rows {
+                if let Some(pid) = row.pid {
+                    by_pid.entry(pid).or_default().push(row);
+                }
+            }
+            let mut count = 0;
+            for (pid, rows) in &by_pid {
+                case.replace_vads_for_pid(*pid, rows)?;
+                case.record_dataset(&format!("vads:{pid}"), run_id, first.map(|output| output.plugin.as_str()), rows.len())?;
+                count += rows.len();
+            }
+            (count, "memory ranges")
+        }
+        "ldrmodules" => {
+            let rows = parse::parse_ldr_modules(text, source)?;
+            case.replace_ldr_modules(&rows)?;
+            case.upsert_observations_for_ldr(&rows, run_id, artifact)?;
+            (rows.len(), "mapped modules")
+        }
+        "cmdline" => {
+            let rows = parse::parse_command_lines(text, source)?;
+            case.replace_command_lines(&rows)?;
+            (rows.len(), "command lines")
+        }
+        "modules" => {
+            let rows = parse::parse_modules(text, source)?;
+            case.replace_modules(&rows)?;
+            (rows.len(), "kernel modules")
+        }
+        "dlls" => {
+            let rows = parse::parse_dlls(text, source)?;
+            case.replace_dlls(&rows)?;
+            (rows.len(), "DLLs")
+        }
+        "services" | "tasks" | "userassist" | "shimcache" | "shellbags" => {
+            let (name, rows, label) = match kind {
+                "services" => ("service", parse::parse_services(text, source)?, "services"),
+                "tasks" => ("task", parse::parse_tasks(text, source)?, "scheduled tasks"),
+                "userassist" => ("userassist", parse::parse_userassist(text, source)?, "UserAssist entries"),
+                "shimcache" => ("shimcache", parse::parse_shimcache(text, source)?, "Shimcache entries"),
+                _ => ("shellbag", parse::parse_shellbags(text, source)?, "shellbags"),
+            };
+            case.replace_persistence(name, &rows)?;
+            case.upsert_observations_for_persistence(&rows, run_id, artifact)?;
+            (rows.len(), label)
+        }
+        "runkeys" => {
+            // One output per registry key.
+            let mut parsed = Vec::new();
+            for output in outputs {
+                parsed.push((parse::parse_run_keys(&output.text, source)?, output.artifact_id()));
+            }
+            let rows: Vec<_> = parsed.iter().flat_map(|(rows, _)| rows.iter().cloned()).collect();
             case.replace_persistence("run", &rows)?;
-            Ok(format!("{} Run key values", rows.len()))
-        },
-    )
-}
-
-fn run_userassist(case: &Case) -> Result<(), BridgeError> {
-    run_simple(case, "userassist", "windows.registry.userassist", &[], |stdout| {
-        let rows = nonempty(parse::parse_userassist(stdout, "volatility3")?, "UserAssist")?;
-        case.replace_persistence("userassist", &rows)?;
-        Ok(format!("{} UserAssist entries", rows.len()))
-    })
-}
-
-fn run_shimcache(case: &Case) -> Result<(), BridgeError> {
-    run_simple(case, "shimcache", "windows.shimcachemem", &[], |stdout| {
-        let rows = nonempty(parse::parse_shimcache(stdout, "volatility3")?, "Shimcache")?;
-        case.replace_persistence("shimcache", &rows)?;
-        Ok(format!("{} Shimcache entries", rows.len()))
-    })
-}
-
-fn nonempty<T>(rows: Vec<T>, label: &str) -> Result<Vec<T>, BridgeError> {
-    if rows.is_empty() {
-        Err(BridgeError::Message(format!(
-            "{label} came back empty"
-        )))
-    } else {
-        Ok(rows)
-    }
-}
-
-fn run_simple(
-    case: &Case,
-    kind: &str,
-    plugin: &str,
-    extra: &[&str],
-    store: impl FnOnce(&str) -> Result<String, BridgeError>,
-) -> Result<(), BridgeError> {
-    let engine = engine(case)?;
-    let command = engine.command(plugin, extra).map_err(BridgeError::Message)?;
-    let job = case.start_job(kind, &command)?;
-    let run_id = case.begin_analysis_run(Some(job), kind, Some(plugin), Some(&command), None)?;
-    let started = Instant::now();
-    let run = engine.run(plugin, extra, |log| {
-        let _ = case.update_job_log(job, log);
-    });
-    let slug = artifact_name(kind).trim_end_matches(".json").to_string();
-    let (stdout_art, _) =
-        case.persist_plugin_artifacts(run_id, job, &slug, &run.stdout, &run.stderr)?;
-    if run.status != 0 {
-        let log = format!(
-            "Volatility 3 exited {}.\n{}\n{}",
-            run.status,
-            run.stderr.trim(),
-            run.stdout.trim()
-        );
-        let ms = elapsed(started);
-        case.finish_job(job, "failed", &log, ms)?;
-        case.finish_analysis_run(run_id, "failed", Some(run.status), Some(ms))?;
-        let _ = case.append_audit(
-            "analysis_run",
-            Some(&format!("run:{run_id}")),
-            None,
-            None,
-            "failed",
-            Some(&serde_json::json!({ "kind": kind, "plugin": plugin })),
-        );
-        return Err(BridgeError::Message(log));
-    }
-    match store(&run.stdout) {
-        Ok(summary) => {
-            let ms = elapsed(started);
-            // Upsert observations for common kinds when store succeeded.
-            let art_id = stdout_art.as_ref().map(|a| a.id);
-            let _ = persist_observations_for_kind(case, kind, &run.stdout, Some(run_id), art_id);
-            case.finish_job(
-                job,
-                "succeeded",
-                &format!("{}\n\n{summary}", run.stderr.trim()),
-                ms,
-            )?;
-            case.finish_analysis_run(run_id, "succeeded", Some(0), Some(ms))?;
-            let _ = case.append_audit(
-                "analysis_run",
-                Some(&format!("run:{run_id}")),
-                None,
-                stdout_art.as_ref().map(|a| a.sha256.as_str()),
-                "succeeded",
-                Some(&serde_json::json!({ "kind": kind, "plugin": plugin })),
-            );
-            Ok(())
-        }
-        Err(error) => {
-            let ms = elapsed(started);
-            case.finish_job(job, "failed", &error.to_string(), ms)?;
-            case.finish_analysis_run(run_id, "parse_failed", Some(0), Some(ms))?;
-            Err(error)
-        }
-    }
-}
-
-fn persist_observations_for_kind(
-    case: &Case,
-    kind: &str,
-    stdout: &str,
-    run_id: Option<i64>,
-    artifact_id: Option<i64>,
-) -> Result<(), BridgeError> {
-    match kind {
-        "injections" | "malfind" => {
-            let rows = parse::parse_findings(stdout, "volatility3")?;
-            case.upsert_observations_for_findings(&rows, run_id, artifact_id)?;
-        }
-        "ldrmodules" | "loader" => {
-            let rows = parse::parse_ldr_modules(stdout, "volatility3")?;
-            case.upsert_observations_for_ldr(&rows, run_id, artifact_id)?;
-        }
-        "network" | "netscan" | "netstat" | "connscan" => {
-            if let Ok(rows) = parse::parse_connections(stdout, "volatility3") {
-                case.upsert_observations_for_connections(&rows, run_id, artifact_id)?;
+            for (rows, artifact) in &parsed {
+                case.upsert_observations_for_persistence(rows, run_id, *artifact)?;
             }
+            (rows.len(), "autorun entries")
         }
-        "services" | "tasks" | "runkeys" | "userassist" | "shimcache" | "shellbags" => {
-            // Persistence kinds vary; skip bulk here — replace_* path may call separately.
+        "consoles" => {
+            let mut parsed = Vec::new();
+            for output in outputs {
+                let rows = if output.source() == "volatility2" {
+                    parse::parse_consoles_text(&output.text, "volatility2")?
+                } else {
+                    parse::parse_console_text(&output.text, "volatility3")?
+                };
+                parsed.push((rows, output.artifact_id()));
+            }
+            let rows: Vec<_> = parsed.iter().flat_map(|(rows, _)| rows.iter().cloned()).collect();
+            case.replace_console_text(&rows)?;
+            for (rows, artifact) in &parsed {
+                case.upsert_observations_for_console(rows, run_id, *artifact)?;
+            }
+            (rows.len(), "console rows")
+        }
+        "clipboard" => {
+            let rows = parse::parse_clipboard(text, source)?;
+            case.replace_clipboard(&rows)?;
+            (rows.len(), "clipboard rows")
+        }
+        "sam" | "lsa" | "cached" => {
+            let (rows, label) = match kind {
+                "sam" => (parse::parse_hashdump(text, source)?, "SAM hashes"),
+                "lsa" => (parse::parse_lsadump(text, source)?, "LSA secrets"),
+                _ => (parse::parse_cachedump(text, source)?, "cached domain hashes"),
+            };
+            case.replace_accounts(kind, &rows)?;
+            (rows.len(), label)
         }
         "filescan" => {
-            let rows = parse::parse_files(stdout, "volatility2").or_else(|_| {
-                parse::parse_files(stdout, "volatility3")
-            })?;
-            case.upsert_observations_for_files(&rows, run_id, artifact_id)?;
+            let rows = parse::parse_files(text, source)?;
+            case.replace_files(&rows)?;
+            case.upsert_observations_for_files(&rows, run_id, artifact)?;
+            (rows.len(), "files")
         }
-        _ => {}
+        "timeliner" => {
+            let rows = parse::parse_timeliner(text, source)?;
+            case.replace_timeliner(&rows)?;
+            (rows.len(), "timeline rows")
+        }
+        "wndscan" => {
+            let rows = parse::parse_windows(text, source)?;
+            case.replace_windows(&rows)?;
+            (rows.len(), "windows")
+        }
+        "suggest" => {
+            let summary = text
+                .lines()
+                .filter(|line| line.to_ascii_lowercase().contains("suggested profile"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let summary = if summary.is_empty() { text.trim().to_string() } else { summary };
+            return Ok(Stored { summary, rows: 0, from });
+        }
+        _ => return Err(BridgeError::Message(format!("nothing stores {kind} output"))),
+    };
+    let plugin = outputs.get(from).map(|output| output.plugin.clone());
+    if kind != "vadinfo" {
+        case.record_dataset(kind, run_id, plugin.as_deref(), count)?;
     }
-    Ok(())
+    case.rebuild_timeline()?;
+    Ok(Stored {
+        summary: format!("{count} {label}"),
+        rows: count,
+        from,
+    })
+}
+
+/// Replace a psxview row with the fuller psscan row for the same process.
+fn with_scan_details(row: ProcessRow, scanned: &[ProcessRow]) -> ProcessRow {
+    let offset = address(row.offset.as_deref());
+    let by_offset = scanned
+        .iter()
+        .find(|scan| offset.is_some() && address(scan.offset.as_deref()) == offset);
+    let mut by_name = scanned
+        .iter()
+        .filter(|scan| scan.pid == row.pid && scan.name == row.name && !has_exited(scan));
+    let found = by_offset.or_else(|| by_name.next().filter(|_| by_name.next().is_none()));
+    match found {
+        Some(scan) => ProcessRow {
+            hidden: true,
+            raw_json: row.raw_json,
+            ..scan.clone()
+        },
+        None => row,
+    }
+}
+
+/// Datasets in the order they must be rebuilt: psxview adds to processes.
+const DATASET_KINDS: &[&str] = &[
+    "processes", "psxview", "cmdline", "network", "injections", "ldrmodules", "modules", "dlls", "services",
+    "tasks", "runkeys", "userassist", "shimcache", "shellbags", "consoles", "clipboard", "sam", "lsa", "cached",
+    "filescan", "timeliner", "wndscan",
+];
+
+/// Read the stored plugin output again with the current parsers. Volatility
+/// does not run, and output that no longer matches its hash is refused.
+pub fn reprocess(case_dir: &Path) -> Result<(), BridgeError> {
+    let (case, _lock) = open_locked(case_dir)?;
+    let started = Instant::now();
+    let job = case.start_job("reprocess", "Read stored plugin output with the current parsers")?;
+    let result = reprocess_all(&case, job);
+    let (status, log) = match &result {
+        Ok(log) => ("succeeded", log.clone()),
+        Err(error) => ("failed", error.to_string()),
+    };
+    case.finish_job(job, status, &log, elapsed(started))?;
+    result.map(|_| ())
+}
+
+fn reprocess_all(case: &Case, job: i64) -> Result<String, BridgeError> {
+    let mut artifacts: HashMap<i64, Vec<SourceArtifact>> = HashMap::new();
+    for artifact in case.list_source_artifacts()? {
+        if artifact.role == "stdout" {
+            artifacts.entry(artifact.run_id).or_default().push(artifact);
+        }
+    }
+    let runs = case.current_runs()?;
+    let usable = |run: &&AnalysisRun| {
+        matches!(run.outcome.as_str(), "succeeded" | "parse_failed") && artifacts.contains_key(&run.id)
+    };
+    let mut plan: Vec<&AnalysisRun> = DATASET_KINDS
+        .iter()
+        .filter_map(|kind| runs.iter().filter(usable).find(|run| run.kind == *kind))
+        .collect();
+    // Memory ranges are stored per process, so several runs can be in use.
+    let mut vad_runs: Vec<i64> = case
+        .list_datasets()?
+        .into_iter()
+        .filter(|dataset| dataset.key.starts_with("vads:"))
+        .filter_map(|dataset| dataset.run_id)
+        .collect();
+    vad_runs.sort_unstable();
+    vad_runs.dedup();
+    plan.extend(runs.iter().filter(usable).filter(|run| vad_runs.contains(&run.id)).rev());
+
+    let mut lines = Vec::new();
+    let mut failures = 0;
+    for old in &plan {
+        match reprocess_run(case, job, old, &artifacts[&old.id]) {
+            Ok(summary) => lines.push(format!("{}: {summary}", old.kind)),
+            Err(error) => {
+                failures += 1;
+                lines.push(format!("{}: failed. {error}", old.kind));
+            }
+        }
+        let _ = case.update_job_log(job, &lines.join("\n"));
+    }
+    for item in case.coverage()? {
+        let planned = plan.iter().any(|run| run.kind == item.key);
+        if !planned && (item.count > 0 || (item.key == "psxview" && !plan.is_empty())) {
+            lines.push(format!("{}: no stored output. Run the plugin again.", item.key));
+        }
+    }
+    if plan.is_empty() {
+        lines.push("This case has no stored plugin output to read.".into());
+    }
+    if failures > 0 {
+        return Err(BridgeError::Message(lines.join("\n")));
+    }
+    Ok(lines.join("\n"))
+}
+
+fn reprocess_run(
+    case: &Case,
+    job: i64,
+    old: &AnalysisRun,
+    artifacts: &[SourceArtifact],
+) -> Result<String, BridgeError> {
+    let started = Instant::now();
+    let run = case.begin_analysis_run(
+        Some(job),
+        &old.kind,
+        old.plugin.as_deref(),
+        old.command.as_deref(),
+        old.tool_version.as_deref(),
+    )?;
+    let result = read_outputs(case, run, old, artifacts).and_then(|outputs| store(case, &old.kind, run, &outputs));
+    let outcome = if result.is_ok() { "succeeded" } else { "parse_failed" };
+    case.finish_analysis_run(run, outcome, None, Some(elapsed(started)))?;
+    case.append_audit(
+        "reprocess",
+        Some(&format!("run:{run}")),
+        None,
+        None,
+        outcome,
+        Some(&serde_json::json!({ "kind": old.kind, "from": old.id })),
+    )?;
+    result.map(|stored| stored.summary)
+}
+
+fn read_outputs(
+    case: &Case,
+    run: i64,
+    old: &AnalysisRun,
+    artifacts: &[SourceArtifact],
+) -> Result<Vec<Output>, BridgeError> {
+    let plugins: Vec<&str> = old.plugin.as_deref().unwrap_or("").split(" + ").collect();
+    let mut outputs = Vec::new();
+    for artifact in artifacts {
+        let bytes = case.read_source_artifact(artifact)?;
+        let file = artifact.relative_path.rsplit('/').next().unwrap_or("");
+        let slug = file.trim_end_matches(".stdout.json").to_string();
+        // The new run points at the same file.
+        let artifact = case.register_source_artifact(
+            run,
+            &artifact.relative_path,
+            &artifact.sha256,
+            artifact.size,
+            artifact.media_type.as_deref(),
+            &artifact.role,
+        )?;
+        let plugin = plugins
+            .iter()
+            .find(|plugin| plugin.rsplit('.').next() == Some(slug.trim_start_matches("vol2_")))
+            .or(plugins.first())
+            .map(|plugin| (*plugin).to_string())
+            .unwrap_or_default();
+        outputs.push(Output {
+            slug,
+            plugin,
+            text: String::from_utf8_lossy(&bytes).into_owned(),
+            artifact: Some(artifact),
+        });
+    }
+    Ok(outputs)
 }
 
 pub fn volatility_config_path() -> std::path::PathBuf {
-    if cfg!(windows) {
-        Path::new(r"C:\ProgramData\VolTrace\volatility.txt").to_path_buf()
-    } else {
-        Path::new("/Library/Application Support/VolTrace/volatility.txt").to_path_buf()
-    }
-}
-
-pub fn saved_volatility() -> Option<String> {
-    let text = std::fs::read_to_string(volatility_config_path()).ok()?;
-    let path = text.trim();
-    if path.is_empty() {
-        None
-    } else {
-        Some(path.to_string())
-    }
-}
-
-pub fn save_volatility(executable: &Path) -> Result<(), BridgeError> {
-    if !executable.is_file() {
-        return Err(BridgeError::Message(
-            "Choose the Volatility 3 executable.".into(),
-        ));
-    }
-    let config = volatility_config_path();
-    if let Some(parent) = config.parent() {
-        std::fs::create_dir_all(parent).map_err(|source| {
-            BridgeError::Message(format!("could not create {}: {source}", parent.display()))
-        })?;
-    }
-    std::fs::write(&config, executable.display().to_string()).map_err(|source| {
-        BridgeError::Message(format!("could not save {}: {source}", config.display()))
-    })?;
-    Ok(())
+    data_dir().join("volatility.txt")
 }
 
 pub fn volatility2_config_path() -> std::path::PathBuf {
-    if cfg!(windows) {
-        Path::new(r"C:\ProgramData\VolTrace\volatility2.txt").to_path_buf()
-    } else {
-        Path::new("/Library/Application Support/VolTrace/volatility2.txt").to_path_buf()
-    }
+    data_dir().join("volatility2.txt")
+}
+
+pub fn saved_volatility() -> Option<String> {
+    trimmed_path(std::fs::read_to_string(volatility_config_path()).ok())
 }
 
 pub fn saved_volatility2() -> Option<String> {
-    let text = std::fs::read_to_string(volatility2_config_path()).ok()?;
-    let path = text.trim();
-    if path.is_empty() {
-        None
-    } else {
-        Some(path.to_string())
-    }
+    trimmed_path(std::fs::read_to_string(volatility2_config_path()).ok())
+}
+
+/// The Volatility 3 path that a local run would use, if one is set.
+pub fn configured_volatility() -> Option<String> {
+    saved_volatility().or_else(|| trimmed_path(std::env::var("VOLTRACE_VOL3").ok()))
+}
+
+/// The Volatility 2 path that a local run would use, if one is set.
+pub fn configured_volatility2() -> Option<String> {
+    saved_volatility2().or_else(|| trimmed_path(std::env::var("VOLTRACE_VOL2").ok()))
+}
+
+pub fn save_volatility(executable: &Path) -> Result<(), BridgeError> {
+    save_executable(executable, &volatility_config_path(), "Choose the Volatility 3 executable.")
 }
 
 pub fn save_volatility2(executable: &Path) -> Result<(), BridgeError> {
+    save_executable(executable, &volatility2_config_path(), "Choose the Volatility 2 executable.")
+}
+
+fn save_executable(executable: &Path, config: &Path, prompt: &str) -> Result<(), BridgeError> {
     if !executable.is_file() {
-        return Err(BridgeError::Message(
-            "Choose the Volatility 2 executable.".into(),
-        ));
+        return Err(BridgeError::Message(prompt.into()));
     }
-    let config = volatility2_config_path();
     if let Some(parent) = config.parent() {
         std::fs::create_dir_all(parent).map_err(|source| {
             BridgeError::Message(format!("could not create {}: {source}", parent.display()))
         })?;
     }
-    std::fs::write(&config, executable.display().to_string()).map_err(|source| {
-        BridgeError::Message(format!("could not save {}: {source}", config.display()))
-    })?;
-    Ok(())
+    std::fs::write(config, executable.display().to_string())
+        .map_err(|source| BridgeError::Message(format!("could not save {}: {source}", config.display())))
 }
 
 fn trimmed_path(value: Option<String>) -> Option<String> {
@@ -1151,25 +1058,6 @@ fn resolve_local_vol3(saved: Option<String>, configured: Option<String>) -> Stri
         return path;
     }
     "vol".to_string()
-}
-
-fn artifact_name(kind: &str) -> &'static str {
-    match kind {
-        "network" => "netscan.json",
-        "injections" => "malfind.json",
-        "cmdline" => "cmdline.json",
-        "modules" => "modules.json",
-        "dlls" => "dlllist.json",
-        "services" => "svcscan.json",
-        "tasks" => "tasks.json",
-        "runkeys" => "runkeys.json",
-        "userassist" => "userassist.json",
-        "shimcache" => "shimcache.json",
-        "cmdscan" => "cmdscan.json",
-        "consoles" => "consoles.json",
-        "ldrmodules" => "ldrmodules.json",
-        _ => "plugin.json",
-    }
 }
 
 fn engine(case: &Case) -> Result<Engine, BridgeError> {
@@ -1209,7 +1097,7 @@ impl Engine {
         if self.transport == "ssh" {
             trimmed_path(std::env::var("VOLTRACE_SSH_VOL2").ok())
         } else {
-            trimmed_path(saved_volatility2()).or_else(|| trimmed_path(std::env::var("VOLTRACE_VOL2").ok()))
+            configured_volatility2()
         }
     }
 
@@ -1232,10 +1120,10 @@ impl Engine {
     }
 
     fn cache_path(&self) -> String {
-        if self.transport == "ssh" || cfg!(windows) {
+        if self.transport == "ssh" {
             r"C:\ProgramData\VolTrace".to_string()
         } else {
-            "/Library/Application Support/VolTrace".to_string()
+            data_dir().display().to_string()
         }
     }
 
@@ -1273,31 +1161,19 @@ impl Engine {
 
     fn run(&self, plugin: &str, extra: &[&str], on_log: impl FnMut(&str)) -> PluginRun {
         if let Err(message) = self.ensure_cache_dir() {
-            return PluginRun {
-                status: -1,
-                stdout: String::new(),
-                stderr: message,
-            };
+            return PluginRun::failed(message);
         }
         let command = match self.command(plugin, extra) {
             Ok(command) => command,
             Err(message) => {
-                return PluginRun {
-                    status: -1,
-                    stdout: String::new(),
-                    stderr: message,
-                };
+                return PluginRun::failed(message);
             }
         };
         let result = if self.transport == "ssh" {
             let host = match self.require_ssh_host() {
                 Ok(host) => host,
                 Err(message) => {
-                    return PluginRun {
-                        status: -1,
-                        stdout: String::new(),
-                        stderr: message,
-                    };
+                    return PluginRun::failed(message);
                 }
             };
             let mut cmd = Command::new("ssh");
@@ -1312,11 +1188,7 @@ impl Engine {
             let vol3 = match self.vol3() {
                 Ok(path) => path,
                 Err(message) => {
-                    return PluginRun {
-                        status: -1,
-                        stdout: String::new(),
-                        stderr: message,
-                    };
+                    return PluginRun::failed(message);
                 }
             };
             let mut cmd = Command::new(&vol3);
@@ -1336,29 +1208,16 @@ impl Engine {
         };
         match result {
             Ok(run) => run,
-            Err(message) => PluginRun {
-                status: -1,
-                stdout: String::new(),
-                stderr: message,
-            },
+            Err(message) => PluginRun::failed(message),
         }
     }
 
-    fn run_vol2_plugin(&self, executable: &str, plugin: &str, profile: &str) -> PluginRun {
-        let profile_arg = format!("--profile={profile}");
-        self.run_vol2_args(executable, &[&profile_arg, plugin, "--output=json"])
-    }
-
-    fn run_vol2_args(&self, executable: &str, args: &[&str]) -> PluginRun {
+    fn run_vol2_args(&self, executable: &str, args: &[&str], on_log: impl FnMut(&str)) -> PluginRun {
         let result = if self.transport == "ssh" {
             let host = match self.require_ssh_host() {
                 Ok(host) => host,
                 Err(message) => {
-                    return PluginRun {
-                        status: -1,
-                        stdout: String::new(),
-                        stderr: message,
-                    };
+                    return PluginRun::failed(message);
                 }
             };
             let mut command = format!("\"{executable}\" -f \"{}\"", self.dump);
@@ -1373,28 +1232,27 @@ impl Engine {
                 .arg("ConnectTimeout=20")
                 .arg(&host)
                 .arg(&command);
-            run_process(cmd, |_| {})
+            run_process(cmd, on_log)
         } else {
             let mut cmd = Command::new(executable);
             cmd.arg("-f").arg(&self.dump);
             for arg in args {
                 cmd.arg(arg);
             }
-            run_process(cmd, |_| {})
+            run_process(cmd, on_log)
         };
         match result {
             Ok(run) => run,
-            Err(message) => PluginRun {
-                status: -1,
-                stdout: String::new(),
-                stderr: message,
-            },
+            Err(message) => PluginRun::failed(message),
         }
     }
 }
 
 fn run_process(mut command: Command, on_log: impl FnMut(&str)) -> Result<PluginRun, String> {
+    // Without this, Windows Python writes the ANSI code page and drops characters.
     command
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUTF8", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1404,14 +1262,34 @@ fn run_process(mut command: Command, on_log: impl FnMut(&str)) -> Result<PluginR
     let captured = read_pipes(stdout, stderr, on_log);
     let status = child.wait().map_err(|error| error.to_string())?;
     Ok(PluginRun {
+        plugin: String::new(),
         status: status.code().unwrap_or(-1),
+        replaced: captured.replaced_bytes(),
         stdout: captured.stdout,
+        raw_stdout: captured.raw_stdout,
         stderr: captured.stderr,
     })
 }
 
 fn elapsed(started: Instant) -> i64 {
     started.elapsed().as_millis().min(i64::MAX as u128) as i64
+}
+
+/// Hash an image and make it the case's image. Replacing one that already has
+/// evidence needs `replace`, because the evidence tables are cleared.
+pub fn ingest_local(case_dir: &Path, dump: &Path, replace: bool) -> Result<(), BridgeError> {
+    let (case, _lock) = open_locked(case_dir)?;
+    // A relative path would only work from the folder it was typed in.
+    let dump = &std::path::absolute(dump).unwrap_or_else(|_| dump.to_path_buf());
+    let job = case.start_job("ingest", &format!("hash {}", dump.display()))?;
+    let started = Instant::now();
+    let result = case.ingest_local_replacing(dump, replace);
+    let (status, log) = match &result {
+        Ok(image) => ("succeeded", format!("{} bytes\n{}", image.size, image.sha256)),
+        Err(error) => ("failed", error.to_string()),
+    };
+    case.finish_job(job, status, &log, elapsed(started))?;
+    result.map(|_| ()).map_err(BridgeError::from)
 }
 
 #[cfg(test)]
@@ -1433,29 +1311,5 @@ mod tests {
         );
         assert_eq!(resolve_local_vol3(None, None), "vol");
         assert_eq!(resolve_local_vol3(Some("  ".into()), Some("  ".into())), "vol");
-    }
-}
-
-pub fn ingest_local(case_dir: &Path, dump: &Path) -> Result<(), BridgeError> {
-    let case = Case::open(case_dir)?;
-    if case.job_running()? {
-        return Err(BridgeError::Busy);
-    }
-    let job = case.start_job("ingest", &format!("map {}", dump.display()))?;
-    let started = Instant::now();
-    match case.ingest_local(dump) {
-        Ok(image) => {
-            case.finish_job(
-                job,
-                "succeeded",
-                &format!("{} bytes\n{}", image.size, image.sha256),
-                elapsed(started),
-            )?;
-            Ok(())
-        }
-        Err(error) => {
-            case.finish_job(job, "failed", &error.to_string(), elapsed(started))?;
-            Err(error.into())
-        }
     }
 }

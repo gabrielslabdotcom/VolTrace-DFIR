@@ -5,6 +5,9 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::coverage::{Coverage, DatasetRun};
+use crate::link::ProcessLink;
+use crate::rules::Flag;
 use crate::image::{inspect_raw, ImageError};
 use crate::remote::{stat_and_hash, RemoteError};
 
@@ -73,7 +76,7 @@ pub struct JobRecord {
     pub elapsed_ms: Option<i64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProcessRow {
     pub pid: Option<i64>,
@@ -89,9 +92,26 @@ pub struct ProcessRow {
     pub source: Option<String>,
     pub raw_json: Option<String>,
     pub hidden: bool,
+    /// Stable observation id, computed for snapshots.
+    #[serde(default)]
+    pub observation_id: Option<String>,
+    /// SQLite rowid, used to fetch the original plugin row on demand.
+    #[serde(default)]
+    pub row_id: Option<i64>,
+    #[serde(default)]
+    pub flags: Vec<Flag>,
+    #[serde(default)]
+    pub score: i32,
+    #[serde(default)]
+    pub command_line: Option<String>,
+    #[serde(default)]
+    pub exe_path: Option<String>,
+    /// Observation id of the parent that was alive when this process started.
+    #[serde(default)]
+    pub parent_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectionRow {
     pub proto: Option<String>,
@@ -106,9 +126,21 @@ pub struct ConnectionRow {
     pub offset: Option<String>,
     pub source: Option<String>,
     pub raw_json: Option<String>,
+    /// Stable observation id, computed for snapshots.
+    #[serde(default)]
+    pub observation_id: Option<String>,
+    /// SQLite rowid, used to fetch the original plugin row on demand.
+    #[serde(default)]
+    pub row_id: Option<i64>,
+    /// Process this row belongs to, resolved by PID, time and name.
+    #[serde(default)]
+    pub link: Option<ProcessLink>,
+    /// listening, loopback, private, public or unknown.
+    #[serde(default)]
+    pub scope: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FindingRow {
     pub pid: Option<i64>,
@@ -120,9 +152,25 @@ pub struct FindingRow {
     pub preview: Option<String>,
     pub source: Option<String>,
     pub raw_json: Option<String>,
+    /// Disassembly column. `preview` holds the hexdump.
+    #[serde(default)]
+    pub disasm: Option<String>,
+    #[serde(default)]
+    pub notes: Option<String>,
+    /// Stable observation id, computed for snapshots.
+    #[serde(default)]
+    pub observation_id: Option<String>,
+    /// SQLite rowid, used to fetch the original plugin row on demand.
+    #[serde(default)]
+    pub row_id: Option<i64>,
+    /// Process this row belongs to, resolved by PID, time and name.
+    #[serde(default)]
+    pub link: Option<ProcessLink>,
+    #[serde(default)]
+    pub flags: Vec<Flag>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CommandLineRow {
     pub pid: Option<i64>,
@@ -130,9 +178,15 @@ pub struct CommandLineRow {
     pub args: Option<String>,
     pub source: Option<String>,
     pub raw_json: Option<String>,
+    /// SQLite rowid, used to fetch the original plugin row on demand.
+    #[serde(default)]
+    pub row_id: Option<i64>,
+    /// Process this row belongs to, resolved by PID, time and name.
+    #[serde(default)]
+    pub link: Option<ProcessLink>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModuleRow {
     pub offset: Option<String>,
@@ -143,9 +197,12 @@ pub struct ModuleRow {
     pub load_time: Option<String>,
     pub source: Option<String>,
     pub raw_json: Option<String>,
+    /// SQLite rowid, used to fetch the original plugin row on demand.
+    #[serde(default)]
+    pub row_id: Option<i64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DllRow {
     pub pid: Option<i64>,
@@ -157,9 +214,12 @@ pub struct DllRow {
     pub load_time: Option<String>,
     pub source: Option<String>,
     pub raw_json: Option<String>,
+    /// SQLite rowid, used to fetch the original plugin row on demand.
+    #[serde(default)]
+    pub row_id: Option<i64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TimelineRow {
     pub at: String,
@@ -167,9 +227,17 @@ pub struct TimelineRow {
     pub summary: String,
     pub pid: Option<i64>,
     pub source: Option<String>,
+    /// `at` normalized to UTC. Empty when the source has no usable time.
+    #[serde(default)]
+    pub sort_at: Option<String>,
+    /// What the timestamp measures.
+    #[serde(default)]
+    pub meaning: Option<String>,
+    #[serde(default)]
+    pub process_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistenceRow {
     pub kind: String,
@@ -180,9 +248,21 @@ pub struct PersistenceRow {
     pub at: Option<String>,
     pub source: Option<String>,
     pub raw_json: Option<String>,
+    /// What `at` measures, for example "key last written".
+    #[serde(default)]
+    pub at_meaning: Option<String>,
+    /// Stable observation id, computed for snapshots.
+    #[serde(default)]
+    pub observation_id: Option<String>,
+    /// SQLite rowid, used to fetch the original plugin row on demand.
+    #[serde(default)]
+    pub row_id: Option<i64>,
+    /// Process this row belongs to, resolved by PID, time and name.
+    #[serde(default)]
+    pub link: Option<ProcessLink>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConsoleTextRow {
     pub pid: Option<i64>,
@@ -190,9 +270,15 @@ pub struct ConsoleTextRow {
     pub kind: String,
     pub text: String,
     pub source: Option<String>,
+    /// Stable observation id, computed for snapshots.
+    #[serde(default)]
+    pub observation_id: Option<String>,
+    /// Process this row belongs to, resolved by PID, time and name.
+    #[serde(default)]
+    pub link: Option<ProcessLink>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClipboardRow {
     pub session: Option<String>,
@@ -201,7 +287,7 @@ pub struct ClipboardRow {
     pub source: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountRow {
     pub kind: String,
@@ -211,15 +297,18 @@ pub struct AccountRow {
     pub source: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileRow {
     pub name: Option<String>,
     pub offset: Option<String>,
     pub source: Option<String>,
+    /// Stable observation id, computed for snapshots.
+    #[serde(default)]
+    pub observation_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowRow {
     pub title: Option<String>,
@@ -227,9 +316,12 @@ pub struct WindowRow {
     pub pid: Option<i64>,
     pub offset: Option<String>,
     pub source: Option<String>,
+    /// Process this row belongs to, resolved by PID, time and name.
+    #[serde(default)]
+    pub link: Option<ProcessLink>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LdrModuleRow {
     pub pid: Option<i64>,
@@ -241,9 +333,20 @@ pub struct LdrModuleRow {
     pub mapped_path: Option<String>,
     pub source: Option<String>,
     pub raw_json: Option<String>,
+    /// Stable observation id, computed for snapshots.
+    #[serde(default)]
+    pub observation_id: Option<String>,
+    /// SQLite rowid, used to fetch the original plugin row on demand.
+    #[serde(default)]
+    pub row_id: Option<i64>,
+    /// Process this row belongs to, resolved by PID, time and name.
+    #[serde(default)]
+    pub link: Option<ProcessLink>,
+    #[serde(default)]
+    pub flags: Vec<Flag>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VadRow {
     pub pid: Option<i64>,
@@ -259,6 +362,9 @@ pub struct VadRow {
     pub commit_charge: Option<i64>,
     pub source: Option<String>,
     pub raw_json: Option<String>,
+    /// SQLite rowid, used to fetch the original plugin row on demand.
+    #[serde(default)]
+    pub row_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -283,6 +389,26 @@ pub struct Snapshot {
     pub ldr_modules: Vec<LdrModuleRow>,
     pub hidden_scan: Option<String>,
     pub vol2_profile: Option<String>,
+    #[serde(default)]
+    pub datasets: Vec<DatasetRun>,
+    #[serde(default)]
+    pub coverage: Vec<Coverage>,
+    /// PIDs with stored VAD ranges.
+    #[serde(default)]
+    pub vad_pids: Vec<i64>,
+}
+
+/// Older versions stored exited processes as hidden and left the exit time in
+/// the raw row only.
+fn with_raw_exit_time(mut row: ProcessRow) -> ProcessRow {
+    if row.exit_time.is_none() {
+        row.exit_time = row
+            .raw_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .and_then(|raw| raw.get("Exit Time")?.as_str().and_then(crate::when::normalize));
+    }
+    row
 }
 
 #[derive(Debug, Clone)]
@@ -336,18 +462,17 @@ impl Case {
             ));
         }
         let case = Self { dir: dir.to_path_buf() };
-        // Backup before migrating when schema is behind.
+        let from = crate::migrate::current_user_version(&case.conn()?)?;
+        if from == crate::migrate::USER_VERSION
+            && case.meta("voltrace_version")?.as_deref() == Some(env!("CARGO_PKG_VERSION"))
         {
-            let conn = case.conn()?;
-            conn.execute_batch(SCHEMA)?;
-            let from = crate::migrate::current_user_version(&conn)?;
-            drop(conn);
-            if from < crate::migrate::USER_VERSION {
-                case.backup_db_if_needed(from)?;
-            }
+            return Ok(case);
+        }
+        case.conn()?.execute_batch(SCHEMA)?;
+        if from < crate::migrate::USER_VERSION {
+            case.backup_db_if_needed(from)?;
         }
         let conn = case.conn()?;
-        conn.execute_batch(SCHEMA)?;
         let version = crate::migrate::migrate(&conn).map_err(|e| {
             CaseError::coded(
                 "migration_failed",
@@ -357,6 +482,9 @@ impl Case {
             )
         })?;
         drop(conn);
+        if from < 4 {
+            case.rebuild_timeline()?;
+        }
         case.stamp_version_after_migration(version)?;
         Ok(case)
     }
@@ -381,7 +509,18 @@ impl Case {
     }
 
     pub fn ingest_local(&self, path: &Path) -> Result<ImageRecord, CaseError> {
+        self.ingest_local_replacing(path, false)
+    }
+
+    /// Choose the memory image. A different image clears the evidence read from
+    /// the previous one, so the caller must confirm with `replace`.
+    pub fn ingest_local_replacing(
+        &self,
+        path: &Path,
+        replace: bool,
+    ) -> Result<ImageRecord, CaseError> {
         let image = inspect_raw(path)?;
+        self.prepare_image_change(&image.sha256, replace)?;
         self.store_image(
             &image.path,
             "local",
@@ -394,6 +533,7 @@ impl Case {
 
     pub fn ingest_remote(&self, host: &str, path: &str) -> Result<ImageRecord, CaseError> {
         let remote = stat_and_hash(host, path)?;
+        self.prepare_image_change(&remote.sha256, false)?;
         self.store_image(
             path,
             "ssh",
@@ -402,6 +542,31 @@ impl Case {
             &remote.sha256,
             remote.modified_utc.as_deref(),
         )
+    }
+
+    fn prepare_image_change(&self, sha256: &str, replace: bool) -> Result<(), CaseError> {
+        let Some(current) = self.image()? else {
+            return Ok(());
+        };
+        if current.sha256 == sha256 {
+            return Ok(());
+        }
+        if self.has_evidence()? && !replace {
+            return Err(CaseError::coded(
+                "image_replace_unconfirmed",
+                "This is a different image. Replacing it clears the evidence tables read from the current image.",
+            ));
+        }
+        self.clear_evidence()?;
+        self.append_audit(
+            "image_replace",
+            Some(&current.path),
+            Some(&current.sha256),
+            Some(sha256),
+            "succeeded",
+            None,
+        )?;
+        Ok(())
     }
 
     pub fn meta(&self, key: &str) -> Result<Option<String>, CaseError> {
@@ -484,7 +649,22 @@ impl Case {
         Ok(running > 0)
     }
 
+    /// Hidden processes come from a separate scan, so a new process list keeps
+    /// them until that scan runs again.
     pub fn replace_processes(&self, rows: &[ProcessRow]) -> Result<(), CaseError> {
+        let hidden: Vec<ProcessRow> = if rows.iter().any(|row| row.hidden) {
+            Vec::new()
+        } else {
+            self.list_processes()?.into_iter().filter(|row| row.hidden).map(with_raw_exit_time).collect()
+        };
+        self.write_processes(rows)?;
+        if !hidden.is_empty() {
+            self.apply_hidden(&hidden)?;
+        }
+        Ok(())
+    }
+
+    fn write_processes(&self, rows: &[ProcessRow]) -> Result<(), CaseError> {
         let mut conn = self.conn()?;
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM processes", [])?;
@@ -547,8 +727,8 @@ impl Case {
         tx.execute("DELETE FROM findings", [])?;
         for row in rows {
             tx.execute(
-                "INSERT INTO findings(pid, process, start_vpn, end_vpn, tag, protection, preview, source, raw_json)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                "INSERT INTO findings(pid, process, start_vpn, end_vpn, tag, protection, preview, source, raw_json, disasm, notes)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     row.pid,
                     row.process,
@@ -559,6 +739,8 @@ impl Case {
                     row.preview,
                     row.source,
                     row.raw_json,
+                    row.disasm,
+                    row.notes,
                 ],
             )?;
         }
@@ -569,8 +751,8 @@ impl Case {
     pub fn list_processes(&self) -> Result<Vec<ProcessRow>, CaseError> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
-            "SELECT pid, ppid, name, offset, threads, handles, session, wow64, create_time, exit_time, source, raw_json, hidden
-             FROM processes ORDER BY pid",
+            "SELECT pid, ppid, name, offset, threads, handles, session, wow64, create_time, exit_time, source, raw_json, hidden, rowid
+             FROM processes ORDER BY pid, create_time, offset",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(ProcessRow {
@@ -587,6 +769,8 @@ impl Case {
                 source: row.get(10)?,
                 raw_json: row.get(11)?,
                 hidden: row.get::<_, Option<i64>>(12)?.unwrap_or(0) != 0,
+                row_id: row.get(13)?,
+                ..ProcessRow::default()
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(CaseError::from)
@@ -595,8 +779,8 @@ impl Case {
     pub fn list_connections(&self) -> Result<Vec<ConnectionRow>, CaseError> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
-            "SELECT proto, local_addr, local_port, foreign_addr, foreign_port, state, pid, owner, created, offset, source, raw_json
-             FROM connections ORDER BY pid, local_port",
+            "SELECT proto, local_addr, local_port, foreign_addr, foreign_port, state, pid, owner, created, offset, source, raw_json, rowid
+             FROM connections ORDER BY pid, local_port, rowid",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(ConnectionRow {
@@ -612,6 +796,8 @@ impl Case {
                 offset: row.get(9)?,
                 source: row.get(10)?,
                 raw_json: row.get(11)?,
+                row_id: row.get(12)?,
+                ..ConnectionRow::default()
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(CaseError::from)
@@ -620,8 +806,8 @@ impl Case {
     pub fn list_findings(&self) -> Result<Vec<FindingRow>, CaseError> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
-            "SELECT pid, process, start_vpn, end_vpn, tag, protection, preview, source, raw_json
-             FROM findings ORDER BY pid",
+            "SELECT pid, process, start_vpn, end_vpn, tag, protection, preview, source, raw_json, disasm, notes, rowid
+             FROM findings ORDER BY pid, rowid",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(FindingRow {
@@ -634,6 +820,10 @@ impl Case {
                 preview: row.get(6)?,
                 source: row.get(7)?,
                 raw_json: row.get(8)?,
+                disasm: row.get(9)?,
+                notes: row.get(10)?,
+                row_id: row.get(11)?,
+                ..FindingRow::default()
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(CaseError::from)
@@ -766,62 +956,109 @@ impl Case {
         Ok(())
     }
 
+    /// Rebuild dated events from the evidence tables. Rows without a usable
+    /// time keep an empty `sort_at`, so they never mix with dated events.
     pub fn rebuild_timeline(&self) -> Result<(), CaseError> {
-        let conn = self.conn()?;
-        conn.execute_batch(
-            r#"
-            DELETE FROM timeline WHERE kind != 'timeliner';
-            INSERT INTO timeline(at, kind, summary, pid, source)
-            SELECT create_time, 'process', COALESCE(name, 'process') || ' started', pid, source
-            FROM processes
-            WHERE create_time IS NOT NULL AND TRIM(create_time) != '';
-            INSERT INTO timeline(at, kind, summary, pid, source)
-            SELECT created, 'network',
-                   TRIM(COALESCE(owner, 'connection') || ' ' || COALESCE(proto, '') || ' ' || COALESCE(state, '')),
-                   pid, source
-            FROM connections
-            WHERE created IS NOT NULL AND TRIM(created) != '';
-            INSERT INTO timeline(at, kind, summary, pid, source)
-            SELECT load_time, 'module', COALESCE(name, 'module') || ' loaded', NULL, source
-            FROM modules
-            WHERE load_time IS NOT NULL AND TRIM(load_time) != '';
-            INSERT INTO timeline(at, kind, summary, pid, source)
-            SELECT load_time, 'dll',
-                   COALESCE(process, 'process') || ' loaded ' || COALESCE(name, 'dll'),
-                   pid, source
-            FROM dlls
-            WHERE load_time IS NOT NULL AND TRIM(load_time) != '';
-            INSERT INTO timeline(at, kind, summary, pid, source)
-            SELECT at, 'persistence',
-                   TRIM(kind || ' ' || COALESCE(name, COALESCE(path, 'persistence'))),
-                   pid, source
-            FROM persistence
-            WHERE at IS NOT NULL AND TRIM(at) != '';
-            INSERT INTO timeline(at, kind, summary, pid, source)
-            SELECT 'unknown', 'persistence',
-                   TRIM(kind || ' ' || COALESCE(name, COALESCE(path, 'persistence')) || ' (no timestamp)'),
-                   pid, source
-            FROM persistence
-            WHERE at IS NULL OR TRIM(at) = '';
-            INSERT INTO timeline(at, kind, summary, pid, source)
-            SELECT 'unknown', 'console',
-                   TRIM(COALESCE(process, 'console') || ' ' || SUBSTR(text, 1, 80)),
-                   pid, source
-            FROM console_text;
-            INSERT INTO timeline(at, kind, summary, pid, source)
-            SELECT 'unknown', 'injection',
-                   TRIM(COALESCE(process, 'process') || ' injection ' || COALESCE(start_vpn, '') || ' ' || COALESCE(protection, '')),
-                   pid, source
-            FROM findings;
-            "#,
-        )?;
+        let mut events: Vec<TimelineRow> = Vec::new();
+        let mut push = |at: Option<&str>, meaning: &str, kind: &str, summary: String, pid, source: &Option<String>| {
+            events.push(TimelineRow {
+                at: at.unwrap_or("unknown").to_string(),
+                kind: kind.into(),
+                summary: summary.split_whitespace().collect::<Vec<_>>().join(" "),
+                pid,
+                source: source.clone(),
+                sort_at: at.and_then(crate::when::normalize),
+                meaning: Some(meaning.into()),
+                process_id: None,
+            });
+        };
+        for row in self.list_processes()? {
+            let name = row.name.as_deref().unwrap_or("process");
+            if let Some(at) = given(&row.create_time) {
+                push(Some(at), "process created", "process", format!("{name} started"), row.pid, &row.source);
+            }
+            if let Some(at) = given(&row.exit_time) {
+                push(Some(at), "process exited", "process", format!("{name} exited"), row.pid, &row.source);
+            }
+        }
+        for row in self.list_connections()? {
+            if let Some(at) = given(&row.created) {
+                let peer = match (row.foreign_addr.as_deref(), row.foreign_port) {
+                    (Some(addr), Some(port)) if port != 0 => format!("to {addr} port {port}"),
+                    _ => format!("on local port {}", row.local_port.unwrap_or(0)),
+                };
+                let summary = format!(
+                    "{} {} {} {peer}",
+                    row.owner.as_deref().unwrap_or("connection"),
+                    row.proto.as_deref().unwrap_or(""),
+                    row.state.as_deref().unwrap_or("")
+                );
+                push(Some(at), "socket created", "network", summary, row.pid, &row.source);
+            }
+        }
+        for row in self.list_modules()? {
+            if let Some(at) = given(&row.load_time) {
+                let summary = format!("{} loaded", row.name.as_deref().unwrap_or("module"));
+                push(Some(at), "module loaded", "module", summary, None, &row.source);
+            }
+        }
+        for row in self.list_dlls()? {
+            if let Some(at) = given(&row.load_time) {
+                let summary = format!(
+                    "{} loaded {}",
+                    row.process.as_deref().unwrap_or("process"),
+                    row.name.as_deref().unwrap_or("dll")
+                );
+                push(Some(at), "module loaded", "dll", summary, row.pid, &row.source);
+            }
+        }
+        for row in self.list_persistence()? {
+            let name = row.name.as_deref().or(row.path.as_deref()).unwrap_or("entry");
+            let kind = match row.kind.as_str() {
+                "service" | "task" | "run" => "persistence",
+                _ => "activity",
+            };
+            let meaning = row.at_meaning.as_deref().unwrap_or("recorded time");
+            push(given(&row.at), meaning, kind, format!("{} {name}", row.kind), row.pid, &row.source);
+        }
+        for row in self.list_console_text()? {
+            let text: String = row.text.chars().take(80).collect();
+            let summary = format!("{} {text}", row.process.as_deref().unwrap_or("console"));
+            push(None, "no recorded time", "console", summary, row.pid, &row.source);
+        }
+        for row in self.list_findings()? {
+            let summary = format!(
+                "{} injection {} {}",
+                row.process.as_deref().unwrap_or("process"),
+                row.start_vpn.as_deref().unwrap_or(""),
+                row.protection.as_deref().unwrap_or("")
+            );
+            push(None, "no recorded time", "injection", summary, row.pid, &row.source);
+        }
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM timeline WHERE kind != 'timeliner'", [])?;
+        insert_timeline(&tx, &events)?;
+        // Rows stored by an older version have no normalized time yet.
+        let undated: Vec<(i64, String)> = {
+            let mut stmt =
+                tx.prepare("SELECT rowid, at FROM timeline WHERE kind = 'timeliner' AND sort_at IS NULL")?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        for (id, at) in undated {
+            if let Some(sort_at) = crate::when::normalize(&at) {
+                tx.execute("UPDATE timeline SET sort_at = ?1 WHERE rowid = ?2", params![sort_at, id])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
     pub fn list_command_lines(&self) -> Result<Vec<CommandLineRow>, CaseError> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
-            "SELECT pid, process, args, source, raw_json FROM command_lines ORDER BY pid",
+            "SELECT pid, process, args, source, raw_json, rowid FROM command_lines ORDER BY pid",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(CommandLineRow {
@@ -830,6 +1067,8 @@ impl Case {
                 args: row.get(2)?,
                 source: row.get(3)?,
                 raw_json: row.get(4)?,
+                row_id: row.get(5)?,
+                ..CommandLineRow::default()
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(CaseError::from)
@@ -838,7 +1077,7 @@ impl Case {
     pub fn list_modules(&self) -> Result<Vec<ModuleRow>, CaseError> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
-            "SELECT offset, base, size, name, path, load_time, source, raw_json FROM modules ORDER BY name",
+            "SELECT offset, base, size, name, path, load_time, source, raw_json, rowid FROM modules ORDER BY name",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(ModuleRow {
@@ -850,6 +1089,7 @@ impl Case {
                 load_time: row.get(5)?,
                 source: row.get(6)?,
                 raw_json: row.get(7)?,
+                row_id: row.get(8)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(CaseError::from)
@@ -858,7 +1098,7 @@ impl Case {
     pub fn list_dlls(&self) -> Result<Vec<DllRow>, CaseError> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
-            "SELECT pid, process, base, size, name, path, load_time, source, raw_json FROM dlls ORDER BY pid, name",
+            "SELECT pid, process, base, size, name, path, load_time, source, raw_json, rowid FROM dlls ORDER BY pid, name",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(DllRow {
@@ -871,6 +1111,7 @@ impl Case {
                 load_time: row.get(6)?,
                 source: row.get(7)?,
                 raw_json: row.get(8)?,
+                row_id: row.get(9)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(CaseError::from)
@@ -879,7 +1120,8 @@ impl Case {
     pub fn list_timeline(&self) -> Result<Vec<TimelineRow>, CaseError> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
-            "SELECT at, kind, summary, pid, source FROM timeline ORDER BY at DESC",
+            "SELECT at, kind, summary, pid, source, sort_at, meaning FROM timeline
+             ORDER BY sort_at IS NULL, sort_at DESC, rowid",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(TimelineRow {
@@ -888,27 +1130,20 @@ impl Case {
                 summary: row.get(2)?,
                 pid: row.get(3)?,
                 source: row.get(4)?,
+                sort_at: row.get(5)?,
+                meaning: row.get(6)?,
+                process_id: None,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(CaseError::from)
     }
 
     pub fn snapshot(&self) -> Result<Snapshot, CaseError> {
-        let processes = self.list_processes()?;
-        if self.list_timeline()?.is_empty()
-            && processes.iter().any(|row| {
-                row.create_time
-                    .as_ref()
-                    .is_some_and(|time| !time.trim().is_empty())
-            })
-        {
-            self.rebuild_timeline()?;
-        }
-        Ok(Snapshot {
+        let mut snap = Snapshot {
             dir: self.dir.display().to_string(),
             image: self.image()?,
             jobs: self.list_jobs()?,
-            processes,
+            processes: self.list_processes()?,
             connections: self.list_connections()?,
             findings: self.list_findings()?,
             command_lines: self.list_command_lines()?,
@@ -924,14 +1159,19 @@ impl Case {
             ldr_modules: self.list_ldr_modules()?,
             hidden_scan: self.meta("hidden_scan")?,
             vol2_profile: self.meta("vol2_profile")?,
-        })
+            datasets: self.list_datasets()?,
+            coverage: self.coverage()?,
+            vad_pids: self.list_vad_pids()?,
+        };
+        crate::annotate::annotate(&mut snap);
+        Ok(snap)
     }
 
     pub fn list_ldr_modules(&self) -> Result<Vec<LdrModuleRow>, CaseError> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
-            "SELECT pid, process, base, in_load, in_init, in_mem, mapped_path, source, raw_json
-             FROM ldr_modules ORDER BY pid, mapped_path",
+            "SELECT pid, process, base, in_load, in_init, in_mem, mapped_path, source, raw_json, rowid
+             FROM ldr_modules ORDER BY pid, mapped_path, base",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(LdrModuleRow {
@@ -944,6 +1184,8 @@ impl Case {
                 mapped_path: row.get(6)?,
                 source: row.get(7)?,
                 raw_json: row.get(8)?,
+                row_id: row.get(9)?,
+                ..LdrModuleRow::default()
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(CaseError::from)
@@ -952,8 +1194,8 @@ impl Case {
     pub fn list_vads_for_pid(&self, pid: i64) -> Result<Vec<VadRow>, CaseError> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
-            "SELECT pid, process, offset, start_vpn, end_vpn, tag, protection, private_memory, parent, file, commit_charge, source, raw_json
-             FROM vads WHERE pid = ?1 ORDER BY start_vpn",
+            "SELECT pid, process, offset, start_vpn, end_vpn, tag, protection, private_memory, parent, file, commit_charge, source, raw_json, rowid
+             FROM vads WHERE pid = ?1",
         )?;
         let rows = stmt.query_map([pid], |row| {
             Ok(VadRow {
@@ -970,15 +1212,18 @@ impl Case {
                 commit_charge: row.get(10)?,
                 source: row.get(11)?,
                 raw_json: row.get(12)?,
+                row_id: row.get(13)?,
             })
         })?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(CaseError::from)
+        let mut rows = rows.collect::<Result<Vec<_>, _>>()?;
+        rows.sort_by_key(|row| address(row.start_vpn.as_deref()));
+        Ok(rows)
     }
 
     pub fn list_dlls_for_pid(&self, pid: i64) -> Result<Vec<DllRow>, CaseError> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
-            "SELECT pid, process, base, size, name, path, load_time, source, raw_json
+            "SELECT pid, process, base, size, name, path, load_time, source, raw_json, rowid
              FROM dlls WHERE pid = ?1 ORDER BY name",
         )?;
         let rows = stmt.query_map([pid], |row| {
@@ -992,6 +1237,7 @@ impl Case {
                 load_time: row.get(6)?,
                 source: row.get(7)?,
                 raw_json: row.get(8)?,
+                row_id: row.get(9)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(CaseError::from)
@@ -1003,8 +1249,8 @@ impl Case {
         tx.execute("DELETE FROM persistence WHERE kind = ?1", [kind])?;
         for row in rows {
             tx.execute(
-                "INSERT INTO persistence(kind, name, detail, path, pid, at, source, raw_json)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT INTO persistence(kind, name, detail, path, pid, at, source, raw_json, at_meaning)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     kind,
                     row.name,
@@ -1013,7 +1259,8 @@ impl Case {
                     row.pid,
                     row.at,
                     row.source,
-                    row.raw_json
+                    row.raw_json,
+                    row.at_meaning
                 ],
             )?;
         }
@@ -1024,7 +1271,7 @@ impl Case {
     pub fn list_persistence(&self) -> Result<Vec<PersistenceRow>, CaseError> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
-            "SELECT kind, name, detail, path, pid, at, source, raw_json FROM persistence ORDER BY kind, name",
+            "SELECT kind, name, detail, path, pid, at, source, raw_json, at_meaning, rowid FROM persistence ORDER BY kind, name, rowid",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(PersistenceRow {
@@ -1036,45 +1283,66 @@ impl Case {
                 at: row.get(5)?,
                 source: row.get(6)?,
                 raw_json: row.get(7)?,
+                at_meaning: row.get(8)?,
+                row_id: row.get(9)?,
+                ..PersistenceRow::default()
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(CaseError::from)
     }
 
-    pub fn apply_hidden(&self, hidden: &[ProcessRow]) -> Result<(), CaseError> {
+    /// Add processes that a memory scan found but the active list lacks.
+    ///
+    /// A hit is skipped when the active list already has that process, matched
+    /// by address, or by PID and name when the addresses differ. Returns the
+    /// rows that were added.
+    pub fn apply_hidden(&self, hidden: &[ProcessRow]) -> Result<Vec<ProcessRow>, CaseError> {
         let mut conn = self.conn()?;
         let tx = conn.transaction()?;
-        tx.execute("UPDATE processes SET hidden = 0", [])?;
-        for row in hidden {
-            let updated = if let Some(pid) = row.pid {
-                tx.execute("UPDATE processes SET hidden = 1 WHERE pid = ?1", [pid])?
-            } else {
-                0
-            };
-            if updated == 0 {
-                tx.execute(
-                    "INSERT INTO processes(pid, ppid, name, offset, threads, handles, session, wow64, create_time, exit_time, source, raw_json, hidden)
-                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1)",
-                    params![
-                        row.pid,
-                        row.ppid,
-                        row.name,
-                        row.offset,
-                        row.threads,
-                        row.handles,
-                        row.session,
-                        row.wow64.map(|value| if value { 1 } else { 0 }),
-                        row.create_time,
-                        row.exit_time,
-                        row.source,
-                        row.raw_json,
-                    ],
-                )?;
+        tx.execute("DELETE FROM processes WHERE hidden = 1", [])?;
+        let listed: Vec<(Option<i64>, String, Option<u64>)> = {
+            let mut stmt = tx.prepare("SELECT pid, name, offset FROM processes")?;
+            let rows = stmt.query_map([], |row| {
+                let name: Option<String> = row.get(1)?;
+                let offset: Option<String> = row.get(2)?;
+                Ok((row.get(0)?, name.unwrap_or_default(), address(offset.as_deref())))
+            })?;
+            rows.collect::<Result<_, _>>()?
+        };
+        let mut added = Vec::new();
+        for row in hidden.iter().filter(|row| !crate::link::has_exited(row)) {
+            let offset = address(row.offset.as_deref());
+            let name = row.name.as_deref().unwrap_or("");
+            let known = listed.iter().any(|(pid, listed_name, listed_offset)| {
+                (offset.is_some() && offset == *listed_offset)
+                    || (row.pid.is_some() && *pid == row.pid && listed_name.eq_ignore_ascii_case(name))
+            });
+            if known {
+                continue;
             }
+            tx.execute(
+                "INSERT INTO processes(pid, ppid, name, offset, threads, handles, session, wow64, create_time, exit_time, source, raw_json, hidden)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1)",
+                params![
+                    row.pid,
+                    row.ppid,
+                    row.name,
+                    row.offset,
+                    row.threads,
+                    row.handles,
+                    row.session,
+                    bool_sql(row.wow64),
+                    row.create_time,
+                    row.exit_time,
+                    row.source,
+                    row.raw_json,
+                ],
+            )?;
+            added.push(ProcessRow { hidden: true, ..row.clone() });
         }
         tx.commit()?;
-        self.set_meta("hidden_scan", if hidden.is_empty() { "clear" } else { "found" })?;
-        Ok(())
+        self.set_meta("hidden_scan", if added.is_empty() { "clear" } else { "found" })?;
+        Ok(added)
     }
 
     pub fn replace_clipboard(&self, rows: &[ClipboardRow]) -> Result<(), CaseError> {
@@ -1154,12 +1422,13 @@ impl Case {
 
     pub fn list_files(&self) -> Result<Vec<FileRow>, CaseError> {
         let conn = self.conn()?;
-        let mut stmt = conn.prepare("SELECT name, offset, source FROM files ORDER BY name")?;
+        let mut stmt = conn.prepare("SELECT name, offset, source FROM files ORDER BY name, offset")?;
         let rows = stmt.query_map([], |row| {
             Ok(FileRow {
                 name: row.get(0)?,
                 offset: row.get(1)?,
                 source: row.get(2)?,
+                ..FileRow::default()
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(CaseError::from)
@@ -1191,6 +1460,7 @@ impl Case {
                 pid: row.get(2)?,
                 offset: row.get(3)?,
                 source: row.get(4)?,
+                ..WindowRow::default()
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(CaseError::from)
@@ -1200,12 +1470,15 @@ impl Case {
         let mut conn = self.conn()?;
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM timeline WHERE kind = 'timeliner'", [])?;
-        for row in rows {
-            tx.execute(
-                "INSERT INTO timeline(at, kind, summary, pid, source) VALUES(?1, 'timeliner', ?2, ?3, ?4)",
-                params![row.at, row.summary, row.pid, row.source],
-            )?;
-        }
+        let rows: Vec<TimelineRow> = rows
+            .iter()
+            .map(|row| TimelineRow {
+                kind: "timeliner".into(),
+                sort_at: crate::when::normalize(&row.at),
+                ..row.clone()
+            })
+            .collect();
+        insert_timeline(&tx, &rows)?;
         tx.commit()?;
         Ok(())
     }
@@ -1236,6 +1509,7 @@ impl Case {
                 kind: row.get(2)?,
                 text: row.get(3)?,
                 source: row.get(4)?,
+                ..ConsoleTextRow::default()
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(CaseError::from)
@@ -1366,7 +1640,7 @@ impl Case {
         )?;
         write_csv(
             &dest_dir.join("findings.csv"),
-            "pid,process,start_vpn,end_vpn,tag,protection,source",
+            "pid,process,start_vpn,end_vpn,tag,protection,notes,source",
             self.list_findings()?.iter().map(|row| {
                 vec![
                     opt_num(row.pid),
@@ -1375,16 +1649,19 @@ impl Case {
                     csv_cell(row.end_vpn.as_deref().unwrap_or("")),
                     csv_cell(row.tag.as_deref().unwrap_or("")),
                     csv_cell(row.protection.as_deref().unwrap_or("")),
+                    csv_cell(row.notes.as_deref().unwrap_or("")),
                     csv_cell(row.source.as_deref().unwrap_or("")),
                 ]
             }),
         )?;
         write_csv(
             &dest_dir.join("timeline.csv"),
-            "at,kind,summary,pid,source",
+            "at,at_utc,meaning,kind,summary,pid,source",
             self.list_timeline()?.iter().map(|row| {
                 vec![
                     csv_cell(&row.at),
+                    csv_cell(row.sort_at.as_deref().unwrap_or("")),
+                    csv_cell(row.meaning.as_deref().unwrap_or("")),
                     csv_cell(&row.kind),
                     csv_cell(&row.summary),
                     opt_num(row.pid),
@@ -1443,7 +1720,7 @@ impl Case {
         )?;
         write_csv(
             &dest_dir.join("persistence.csv"),
-            "kind,name,detail,path,pid,at,source",
+            "kind,name,detail,path,pid,at,at_meaning,source",
             self.list_persistence()?.iter().map(|row| {
                 vec![
                     csv_cell(&row.kind),
@@ -1452,6 +1729,7 @@ impl Case {
                     csv_cell(row.path.as_deref().unwrap_or("")),
                     opt_num(row.pid),
                     csv_cell(row.at.as_deref().unwrap_or("")),
+                    csv_cell(row.at_meaning.as_deref().unwrap_or("")),
                     csv_cell(row.source.as_deref().unwrap_or("")),
                 ]
             }),
@@ -1524,11 +1802,15 @@ impl Case {
         sha256: &str,
         acquired_at: Option<&str>,
     ) -> Result<ImageRecord, CaseError> {
-        let conn = self.conn()?;
-        conn.execute("DELETE FROM images", [])?;
-        conn.execute(
+        // The OS banner belongs to the image bytes, so it survives a move.
+        self.conn()?.execute(
             "INSERT INTO images(id, path, transport, ssh_host, size, sha256, os_banner, acquired_at, created_at)
-             VALUES(1, ?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7)",
+             VALUES(1, ?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+               os_banner = CASE WHEN images.sha256 = excluded.sha256 THEN images.os_banner END,
+               path = excluded.path, transport = excluded.transport, ssh_host = excluded.ssh_host,
+               size = excluded.size, sha256 = excluded.sha256, acquired_at = excluded.acquired_at,
+               created_at = excluded.created_at",
             params![
                 path,
                 transport,
@@ -1564,7 +1846,7 @@ fn map_image(row: &rusqlite::Row<'_>) -> rusqlite::Result<ImageRecord> {
     })
 }
 
-fn map_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRecord> {
+pub(crate) fn map_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRecord> {
     Ok(JobRecord {
         id: row.get(0)?,
         kind: row.get(1)?,
@@ -1604,6 +1886,37 @@ fn csv_cell(value: &str) -> String {
     } else {
         value.to_string()
     }
+}
+
+fn given(value: &Option<String>) -> Option<&str> {
+    value.as_deref().map(str::trim).filter(|text| !text.is_empty())
+}
+
+/// Numeric value of a `0x` address, for comparing and sorting.
+pub fn address(value: Option<&str>) -> Option<u64> {
+    let text = value?.trim();
+    match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        Some(hex) => u64::from_str_radix(hex, 16).ok(),
+        None => text.parse().ok(),
+    }
+}
+
+fn insert_timeline(conn: &Connection, rows: &[TimelineRow]) -> Result<(), CaseError> {
+    let mut stmt = conn.prepare(
+        "INSERT INTO timeline(at, kind, summary, pid, source, sort_at, meaning) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )?;
+    for row in rows {
+        stmt.execute(params![
+            row.at,
+            row.kind,
+            row.summary,
+            row.pid,
+            row.source,
+            row.sort_at,
+            row.meaning
+        ])?;
+    }
+    Ok(())
 }
 
 fn bool_sql(value: Option<bool>) -> Option<i64> {
@@ -1848,8 +2161,8 @@ mod tests {
             create_time: Some("2024-11-15".into()),
             exit_time: None,
             source: Some("volatility3".into()),
-            raw_json: None,
             hidden: false,
+            ..ProcessRow::default()
         }])
         .unwrap();
 
@@ -1863,6 +2176,7 @@ mod tests {
         let csv = std::fs::read_to_string(csv_path).unwrap();
         assert!(csv.contains("System"));
         assert!(csv.contains("volatility3"));
+        case.rebuild_timeline().unwrap();
         let snap = case.snapshot().unwrap();
         assert!(snap.timeline.iter().any(|row| {
             row.kind == "process" && row.at == "2024-11-15" && row.summary.contains("System")
@@ -1877,7 +2191,7 @@ mod tests {
             in_mem: Some(true),
             mapped_path: Some(r"\Windows\Temp\evil.dll".into()),
             source: Some("volatility3".into()),
-            raw_json: None,
+            ..LdrModuleRow::default()
         }])
         .unwrap();
         let ldr = case.list_ldr_modules().unwrap();
@@ -1900,7 +2214,7 @@ mod tests {
                 file: None,
                 commit_charge: Some(1),
                 source: Some("volatility3".into()),
-                raw_json: None,
+                ..VadRow::default()
             }],
         )
         .unwrap();

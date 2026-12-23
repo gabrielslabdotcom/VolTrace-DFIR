@@ -51,12 +51,27 @@ impl Default for AiProviderConfig {
     }
 }
 
+/// True only when the endpoint's host is this computer.
 fn endpoint_looks_local(endpoint: &str) -> bool {
-    let e = endpoint.to_ascii_lowercase();
-    e.contains("127.0.0.1")
-        || e.contains("localhost")
-        || e.contains(":11434")
-        || e.trim().is_empty()
+    let text = endpoint.trim().to_ascii_lowercase();
+    if text.is_empty() {
+        return true;
+    }
+    let rest = text.split_once("://").map_or(text.as_str(), |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let host = match host_port.strip_prefix('[') {
+        Some(inner) => inner.split(']').next().unwrap_or(""),
+        None => host_port.split(':').next().unwrap_or(""),
+    };
+    host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|address| address.is_loopback())
+}
+
+/// True when a request would send case data off this computer. A local Ollama
+/// forwards models tagged `cloud` to its hosted service.
+fn leaves_machine(config: &AiProviderConfig) -> bool {
+    let model = config.model.trim().to_ascii_lowercase();
+    !endpoint_looks_local(&config.endpoint) || model.ends_with("-cloud") || model.ends_with(":cloud")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -212,16 +227,8 @@ pub struct GenerateNarrativeResult {
     pub report_path: String,
 }
 
-fn machine_config_dir() -> PathBuf {
-    if cfg!(windows) {
-        PathBuf::from(r"C:\ProgramData\VolTrace")
-    } else {
-        PathBuf::from("/Library/Application Support/VolTrace")
-    }
-}
-
 pub fn load_ai_config() -> AiProviderConfig {
-    let dir = machine_config_dir();
+    let dir = crate::paths::data_dir();
     let path = dir.join("ai.json");
     let mut cfg = if let Ok(text) = std::fs::read_to_string(&path) {
         serde_json::from_str(&text).unwrap_or_default()
@@ -240,7 +247,7 @@ pub fn load_ai_config() -> AiProviderConfig {
 }
 
 pub fn save_ai_config(config: &AiProviderConfig) -> Result<(), AiError> {
-    let dir = machine_config_dir();
+    let dir = crate::paths::data_dir();
     std::fs::create_dir_all(&dir).map_err(|e| AiError::Message(format!("ai config dir: {e}")))?;
     let path = dir.join("ai.json");
     // Never persist API keys in plaintext ai.json — session/request supplies the key.
@@ -249,7 +256,7 @@ pub fn save_ai_config(config: &AiProviderConfig) -> Result<(), AiError> {
         if !key.is_empty() {
             let key_path = dir.join("ai.key");
             // Best-effort local key file with restrictive note; prefer OS keychain later.
-            let _ = std::fs::write(&key_path, key);
+            std::fs::write(&key_path, key).map_err(|e| AiError::Message(format!("write ai.key: {e}")))?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -293,6 +300,14 @@ pub fn redact_brief(
     // Prefer graph-known ids only (drop dangling edge endpoints).
     valid_ids.retain(|id| graph.nodes.iter().any(|n| n.id == *id));
 
+    // A name seen in one profile path is masked wherever else it appears.
+    let mut names: Vec<String> = selected_nodes
+        .iter()
+        .flat_map(|node| profile_names(&node.detail).into_iter().chain(profile_names(&node.label)))
+        .collect();
+    names.sort_by_key(|name| std::cmp::Reverse(name.len()));
+    names.dedup();
+
     let mut top_nodes: Vec<serde_json::Value> = Vec::new();
     for node in &selected_nodes {
         let mut detail = node.detail.clone();
@@ -304,18 +319,20 @@ pub fn redact_brief(
         }
         let mut label = node.label.clone();
         if options.redact_ips {
-            let before = detail.clone();
-            detail = redact_ipv4(&detail);
-            label = redact_ipv4(&label);
-            if detail != before {
+            let before = (detail.clone(), label.clone());
+            detail = redact_ips(&detail);
+            label = redact_ips(&label);
+            if (&detail, &label) != (&before.0, &before.1) {
                 tokenized.push(format!("ip_in:{}", node.id));
             }
         }
         if options.redact_usernames {
-            let before = detail.clone();
-            detail = redact_user_paths(&detail);
-            label = redact_user_paths(&label);
-            if detail != before {
+            let before = (detail.clone(), label.clone());
+            for name in &names {
+                detail = mask_word(&detail, name);
+                label = mask_word(&label, name);
+            }
+            if (&detail, &label) != (&before.0, &before.1) {
                 tokenized.push(format!("path_user_in:{}", node.id));
                 stripped.push(format!("path:{}", node.id));
             }
@@ -381,42 +398,83 @@ pub fn redact_brief(
     (payload, manifest)
 }
 
+/// Mask IPv4 and IPv6 addresses.
+fn redact_ips(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(|ch: char| ch.is_ascii_hexdigit() || ch == ':') {
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let end = rest
+            .find(|ch: char| !(ch.is_ascii_hexdigit() || ch == ':' || ch == '.'))
+            .unwrap_or(rest.len());
+        let (run, after) = rest.split_at(end);
+        let bare = run.trim_end_matches('.');
+        if bare.len() > 2 && bare.parse::<std::net::Ipv6Addr>().is_ok() {
+            out.push_str("[IP]");
+        } else {
+            out.push_str(&redact_ipv4(run));
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
 fn redact_ipv4(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if let Some((end, _)) = match_ipv4(&text[i..]) {
+    let mut rest = text;
+    while let Some(ch) = rest.chars().next() {
+        if let Some((end, _)) = match_ipv4(rest) {
             out.push_str("[IP]");
-            i += end;
+            rest = &rest[end..];
         } else {
-            out.push(text[i..].chars().next().unwrap());
-            i += text[i..].chars().next().unwrap().len_utf8();
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
         }
     }
     out
 }
 
-/// Redact `C:\Users\<name>\...` and `/Users/<name>/...` and `/home/<name>/...`.
-fn redact_user_paths(text: &str) -> String {
-    let mut out = text.to_string();
-    let lower = out.to_ascii_lowercase();
-    if let Some(idx) = lower.find("\\users\\") {
-        let start = idx + "\\users\\".len();
-        if let Some(rel) = out[start..].find(['\\', '/']) {
-            let end = start + rel;
-            out.replace_range(start..end, "[USER]");
-        }
-    }
-    for marker in ["/Users/", "/home/", "/users/"] {
-        if let Some(idx) = out.find(marker) {
-            let start = idx + marker.len();
-            if let Some(rel) = out[start..].find(['/', '\\']) {
-                let end = start + rel;
-                out.replace_range(start..end, "[USER]");
+const PROFILE_ROOTS: &[&str] = &["\\users\\", "\\documents and settings\\", "/users/", "/home/"];
+const SHARED_PROFILES: &[&str] = &["public", "default", "all users", "default user", "[user]"];
+
+/// Account names used as profile folders in this text.
+fn profile_names(text: &str) -> Vec<String> {
+    let lower = text.to_ascii_lowercase();
+    let mut names = Vec::new();
+    for root in PROFILE_ROOTS {
+        for (at, _) in lower.match_indices(root) {
+            let start = at + root.len();
+            let end = text[start..]
+                .find(['\\', '/', '"', '\n'])
+                .map_or(text.len(), |length| start + length);
+            let name = text[start..end].trim();
+            if !name.is_empty() && !SHARED_PROFILES.contains(&name.to_ascii_lowercase().as_str()) {
+                names.push(name.to_string());
             }
         }
     }
+    names
+}
+
+/// Replace whole-word matches, ignoring ASCII case.
+fn mask_word(text: &str, word: &str) -> String {
+    let (lower, word) = (text.to_ascii_lowercase(), word.to_ascii_lowercase());
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    for (at, _) in lower.match_indices(&word) {
+        let end = at + word.len();
+        let inside = lower[..at].chars().next_back().is_some_and(char::is_alphanumeric)
+            || lower[end..].chars().next().is_some_and(char::is_alphanumeric);
+        if inside {
+            continue;
+        }
+        out.push_str(&text[copied..at]);
+        out.push_str("[USER]");
+        copied = end;
+    }
+    out.push_str(&text[copied..]);
     out
 }
 
@@ -509,14 +567,14 @@ pub fn generate_narrative(
     if let Some(key) = &request.api_key {
         config.api_key = Some(key.clone());
     }
+    let remote = request.use_cloud || leaves_machine(&config);
+    if remote && !request.confirm_redaction {
+        return Err(AiError::Message(
+            "This sends case data to another computer. Review what is sent and confirm first.".into(),
+        ));
+    }
     if request.use_cloud {
         config.mode = "cloud".into();
-        if !request.confirm_redaction {
-            return Err(AiError::Message(
-                "Cloud generation requires confirm_redaction after reviewing the redaction manifest."
-                    .into(),
-            ));
-        }
         let key = config.api_key.as_deref().unwrap_or("").trim();
         if key.is_empty() {
             return Err(AiError::Message(
@@ -533,7 +591,7 @@ pub fn generate_narrative(
             config.model = CLOUD_AI_MODEL.into();
         }
     } else {
-        config.mode = "local".into();
+        config.mode = if remote { "cloud" } else { "local" }.into();
         if config.endpoint.trim().is_empty() {
             config.endpoint = LOCAL_AI_ENDPOINT.into();
         }
@@ -547,7 +605,7 @@ pub fn generate_narrative(
 
     let options = RedactionOptions {
         include_console_excerpts: request.include_console_excerpts,
-        redact_usernames: request.use_cloud || RedactionOptions::default().redact_usernames,
+        redact_usernames: remote,
         redact_ips: true,
         ..RedactionOptions::default()
     };
@@ -611,21 +669,12 @@ pub fn generate_narrative(
     let response_path = ai_dir.join(format!("narrative_{stamp}.json"));
     write_json(&response_path, &narrative)?;
 
-    let mut report = render_analyst_report(&brief, &graph, &threads, Some(&narrative));
-    report = report.replace("run pending", "run pending");
+    let report = render_analyst_report(&brief, &graph, &threads, Some(&narrative));
+    // Reports stay under ai/. Writing into export/ would break a bundle that
+    // was already verified.
+    let report_path = ai_dir.join(format!("report_{stamp}.md"));
 
-    // Persist under ai/ so frozen export does not discard the report.
-    let ai_report_path = ai_dir.join(format!("report_{stamp}.md"));
-    std::fs::write(&ai_report_path, &report).map_err(|e| AiError::Message(e.to_string()))?;
-    // Convenience copies for UI / openers (may be replaced on next frozen export).
-    let export_dir = case.dir().join("export");
-    std::fs::create_dir_all(&export_dir).map_err(|e| AiError::Message(e.to_string()))?;
-    let report_path = export_dir.join("investigation_report.md");
-    let export_ai_report = export_dir.join("ai_narrative_report.md");
-    std::fs::write(&report_path, &report).map_err(|e| AiError::Message(e.to_string()))?;
-    std::fs::write(&export_ai_report, &report).map_err(|e| AiError::Message(e.to_string()))?;
-
-    let redaction_level = if request.use_cloud {
+    let redaction_level = if remote {
         "cloud-redacted"
     } else {
         "local"
@@ -650,8 +699,6 @@ pub fn generate_narrative(
 
     let report = report.replace("run pending", &format!("run id {run_id}"));
     std::fs::write(&report_path, &report).map_err(|e| AiError::Message(e.to_string()))?;
-    std::fs::write(&export_ai_report, &report).map_err(|e| AiError::Message(e.to_string()))?;
-    std::fs::write(&ai_report_path, &report).map_err(|e| AiError::Message(e.to_string()))?;
 
     let _ = case.append_audit(
         "ai_run",
@@ -675,8 +722,9 @@ pub fn generate_narrative(
 pub fn latest_narrative(case: &Case) -> Result<Option<AiNarrative>, AiError> {
     let runs = case.list_ai_runs()?;
     let graph = load_trace_graph(case)?;
-    let active_hash = graph.as_ref().map(|g| g.graph_hash.clone());
-    let active_ruleset = graph.as_ref().map(|g| g.ruleset_version.clone());
+    // A narrative describes one graph. With no graph, or an outdated one, it
+    // may describe evidence that has since changed.
+    let trace_stale = case.trace_state()?.state != "current";
 
     for run in runs {
         let Some(path) = run.response_path else { continue };
@@ -691,13 +739,12 @@ pub fn latest_narrative(case: &Case) -> Result<Option<AiNarrative>, AiError> {
         }
         let text = std::fs::read_to_string(&p).map_err(|e| AiError::Message(e.to_string()))?;
         if let Ok(mut narrative) = serde_json::from_str::<AiNarrative>(&text) {
-            let stale = active_hash
-                .as_ref()
-                .is_some_and(|h| h != &narrative.graph_hash)
-                || (active_ruleset.as_ref().is_some_and(|r| {
-                    !narrative.ruleset_version.is_empty() && r != &narrative.ruleset_version
-                }));
-            narrative.stale = stale;
+            narrative.stale = trace_stale
+                || graph.as_ref().is_none_or(|graph| {
+                    graph.graph_hash != narrative.graph_hash
+                        || (!narrative.ruleset_version.is_empty()
+                            && graph.ruleset_version != narrative.ruleset_version)
+                });
             return Ok(Some(narrative));
         }
     }
@@ -854,7 +901,7 @@ fn theory_from_node(node: &TraceNode, graph: &TraceGraph) -> TheoryItem {
             node.label
         ));
     }
-    if node.kind == "persistence" || node.badges.iter().any(|b| b == "PERSISTENCE") {
+    if node.kind == "persistence" || node.badges.iter().any(|b| b == "PERSIST") {
         next_steps.push(format!(
             "Verify persistence source for {} (service / Run key / task)",
             node.label
@@ -868,7 +915,7 @@ fn theory_from_node(node: &TraceNode, graph: &TraceGraph) -> TheoryItem {
     let mitre = if node.badges.iter().any(|b| b == "INJECTION") {
         Some("T1055".into())
     } else if node.badges.iter().any(|b| b == "HIDDEN") {
-        Some("T1055.012".into())
+        Some("T1014".into())
     } else {
         None
     };
@@ -1659,6 +1706,40 @@ mod tests {
     }
 
     #[test]
+    fn only_this_computer_counts_as_local() {
+        for local in ["", "http://127.0.0.1:11434/v1", "http://localhost/v1", "http://[::1]:11434"] {
+            assert!(endpoint_looks_local(local), "{local}");
+        }
+        for remote in [
+            "http://10.0.0.8:11434/v1",
+            "https://ollama.com/v1",
+            "https://localhost.example.com/v1",
+            "https://example.com/127.0.0.1",
+            "http://localhost@example.com/v1",
+        ] {
+            assert!(!endpoint_looks_local(remote), "{remote}");
+        }
+        let hosted = AiProviderConfig { model: "gpt-oss:120b-cloud".into(), ..Default::default() };
+        assert!(leaves_machine(&hosted));
+        assert!(!leaves_machine(&AiProviderConfig::default()));
+    }
+
+    #[test]
+    fn every_address_and_username_is_masked() {
+        assert_eq!(redact_ips("[fe80::1]:443 -> 10.0.0.5:80, ::1 at 12:30:59"), "[[IP]]:443 -> [IP]:80, [IP] at 12:30:59");
+        let text = r"C:\Users\Ana Li\a.exe C:\Documents and Settings\bob\b.exe /home/carl";
+        let mut masked = format!("{text} run by BOB, not bobby");
+        for name in profile_names(text) {
+            masked = mask_word(&masked, &name);
+        }
+        assert_eq!(
+            masked,
+            r"C:\Users\[USER]\a.exe C:\Documents and Settings\[USER]\b.exe /home/[USER] run by [USER], not bobby"
+        );
+        assert!(profile_names(r"C:\Users\Public\x.exe").is_empty());
+    }
+
+    #[test]
     fn deterministic_theory_has_activity_and_steps() {
         let node = sample_node("obs:abc", "svchost.exe (1052)", &["HIDDEN", "INJECTION", "NETWORK"]);
         let graph = TraceGraph {
@@ -1669,6 +1750,7 @@ mod tests {
             ruleset_version: "1".into(),
             image_sha256: String::new(),
             input_run_ids: Vec::new(),
+            notes: Vec::new(),
             nodes: vec![node.clone()],
             edges: Vec::new(),
         };
@@ -1690,6 +1772,7 @@ mod tests {
             ruleset_version: "1".into(),
             image_sha256: String::new(),
             input_run_ids: Vec::new(),
+            notes: Vec::new(),
             nodes: vec![node.clone()],
             edges: Vec::new(),
         };

@@ -1,37 +1,24 @@
 //! Deterministic Memory Trace graph, scoring, and case brief.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::case::{
-    Case, CaseError, CommandLineRow, ConnectionRow, ConsoleTextRow, FindingRow, LdrModuleRow,
-    PersistenceRow, ProcessRow, Snapshot,
-};
+use crate::case::{Case, CaseError, Snapshot};
+use crate::link::ProcessLink;
+use crate::rules::{self, notable};
 
 pub const TRACE_GRAPH_FORMAT_VERSION: u32 = 2;
 pub const CASE_BRIEF_FORMAT_VERSION: u32 = 2;
-pub const CASE_FORMAT: &str = "3";
+pub const CASE_FORMAT: &str = crate::migrate::CASE_FORMAT_CURRENT;
 pub const RULESET_VERSION: &str = crate::evidence::RULESET_VERSION;
 
-const LOCATED_BINARIES: &[&str] = &[
-    "explorer.exe",
-    "svchost.exe",
-    "csrss.exe",
-    "lsass.exe",
-    "services.exe",
-    "smss.exe",
-];
-const SINGLETONS: &[&str] = &[
-    "smss.exe",
-    "wininit.exe",
-    "lsass.exe",
-    "services.exe",
-    "lsm.exe",
-];
+/// Most file and loader rows never help an investigation. Past this many
+/// matches the graph keeps the first ones and says so in its notes.
+const NODE_LIMIT: usize = 500;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -88,6 +75,9 @@ pub struct TraceGraph {
     pub image_sha256: String,
     #[serde(default)]
     pub input_run_ids: Vec<i64>,
+    /// What the graph leaves out, in plain words.
+    #[serde(default)]
+    pub notes: Vec<String>,
     pub nodes: Vec<TraceNode>,
     pub edges: Vec<TraceEdge>,
 }
@@ -139,6 +129,9 @@ pub struct EvidenceThread {
     pub notes: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    /// The analyst's decision: open, verified or rejected.
+    #[serde(default)]
+    pub disposition: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -152,119 +145,6 @@ pub struct EvidenceThreadInput {
 
 pub fn app_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
-}
-
-pub fn unusual_path(args: &str) -> bool {
-    let lower = args.to_ascii_lowercase();
-    ["temp", "appdata", "documents and settings", "recycler"]
-        .iter()
-        .any(|part| lower.contains(part))
-}
-
-pub fn unexpected_location(name: Option<&str>, args: &str) -> bool {
-    let name = name.unwrap_or("").to_ascii_lowercase();
-    if !LOCATED_BINARIES.contains(&name.as_str()) {
-        return false;
-    }
-    if !args.contains('\\') && !args.contains('/') {
-        return false;
-    }
-    let lower = args.to_ascii_lowercase();
-    !lower.contains("system32") && !lower.contains("syswow64")
-}
-
-pub fn singleton_repeats(processes: &[ProcessRow]) -> BTreeSet<String> {
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    for row in processes {
-        let name = row.name.as_deref().unwrap_or("").to_ascii_lowercase();
-        if !SINGLETONS.contains(&name.as_str()) {
-            continue;
-        }
-        *counts.entry(name).or_default() += 1;
-    }
-    counts
-        .into_iter()
-        .filter(|(_, count)| *count > 1)
-        .map(|(name, _)| name)
-        .collect()
-}
-
-pub fn interesting_ldr(row: &LdrModuleRow) -> bool {
-    let path = row.mapped_path.as_deref().unwrap_or("").to_ascii_lowercase();
-    if path.ends_with(".mui") {
-        return false;
-    }
-    row.in_mem.unwrap_or(false) && (!row.in_load.unwrap_or(true) || !row.in_init.unwrap_or(true))
-}
-
-fn cmdline_for(lines: &[CommandLineRow], pid: Option<i64>) -> String {
-    let Some(pid) = pid else {
-        return String::new();
-    };
-    lines
-        .iter()
-        .find(|line| line.pid == Some(pid))
-        .and_then(|line| line.args.clone())
-        .unwrap_or_default()
-}
-
-fn process_obs_id(image: &str, row: &ProcessRow) -> (String, String) {
-    let locator = crate::evidence::process_locator(row);
-    let digest = crate::evidence::row_digest_json(&crate::evidence::process_canonical(row));
-    let id = crate::evidence::make_observation_id(image, "process", &locator, &digest);
-    let legacy = row
-        .pid
-        .map(|pid| format!("proc:{pid}"))
-        .unwrap_or_else(|| id.clone());
-    (id, legacy)
-}
-
-fn connection_obs_id(image: &str, row: &ConnectionRow, index: usize) -> (String, String) {
-    let locator = crate::evidence::connection_locator(row);
-    let digest = crate::evidence::row_digest_json(&crate::evidence::connection_canonical(row));
-    let id = crate::evidence::make_observation_id(image, "connection", &locator, &digest);
-    (id, format!("conn:{index}"))
-}
-
-fn injection_obs_id(image: &str, row: &FindingRow) -> (String, String) {
-    let locator = crate::evidence::finding_locator(row);
-    let digest = crate::evidence::row_digest_json(&crate::evidence::finding_canonical(row));
-    let id = crate::evidence::make_observation_id(image, "injection", &locator, &digest);
-    let legacy = format!(
-        "inj:{}:{}",
-        row.pid.unwrap_or(0),
-        row.start_vpn.as_deref().unwrap_or("?")
-    );
-    (id, legacy)
-}
-
-fn persistence_obs_id(image: &str, row: &PersistenceRow, index: usize) -> (String, String) {
-    let locator = crate::evidence::persistence_locator(row, index);
-    let digest = crate::evidence::row_digest_json(&crate::evidence::persistence_canonical(row));
-    let id = crate::evidence::make_observation_id(image, "persistence", &locator, &digest);
-    (id, format!("persist:{index}"))
-}
-
-fn console_obs_id(image: &str, row: &ConsoleTextRow, index: usize) -> (String, String) {
-    let locator = crate::evidence::console_locator(row, index);
-    let digest = crate::evidence::row_digest_json(&crate::evidence::console_canonical(row));
-    let id = crate::evidence::make_observation_id(image, "console", &locator, &digest);
-    (id, format!("console:{index}"))
-}
-
-fn file_obs_id(image: &str, row: &crate::case::FileRow, index: usize) -> (String, String) {
-    let locator = crate::evidence::file_locator(row);
-    let digest = crate::evidence::row_digest_json(&crate::evidence::file_canonical(row));
-    let id = crate::evidence::make_observation_id(image, "file", &locator, &digest);
-    (id, format!("file:{index}"))
-}
-
-fn ldr_obs_id(image: &str, row: &LdrModuleRow, index: usize) -> (String, String) {
-    let locator = crate::evidence::ldr_locator(row);
-    let digest = crate::evidence::row_digest_json(&crate::evidence::ldr_canonical(row));
-    let id = crate::evidence::make_observation_id(image, "loader", &locator, &digest);
-    let legacy = format!("ldr:{}:{index}", row.pid.unwrap_or(0));
-    (id, legacy)
 }
 
 fn edge_with(
@@ -291,73 +171,41 @@ fn edge_with(
     }
 }
 
-fn score_process(
-    row: &ProcessRow,
-    args: &str,
-    repeats: &BTreeSet<String>,
-    findings: &[FindingRow],
-    ldr: &[LdrModuleRow],
-    connections: &[ConnectionRow],
-) -> (i32, Vec<String>) {
-    let mut score = 0;
-    let mut badges = Vec::new();
-    let name = row.name.as_deref().unwrap_or("").to_ascii_lowercase();
+fn node(id: &str, kind: &str, label: String, legacy: String) -> TraceNode {
+    TraceNode {
+        id: id.into(),
+        kind: kind.into(),
+        label,
+        pid: None,
+        score: 0,
+        badges: Vec::new(),
+        detail: String::new(),
+        source_plugin: None,
+        source_job_kind: None,
+        record_ref: Some(legacy.clone()),
+        legacy_id: Some(legacy),
+        resolution_status: Some("resolved".into()),
+    }
+}
 
-    if row.hidden {
-        score += 40;
-        badges.push("HIDDEN".into());
-    }
-    if unexpected_location(row.name.as_deref(), args) {
-        score += 25;
-        badges.push("UNEXPECTED LOCATION".into());
-    }
-    if unusual_path(args) {
-        score += 15;
-        badges.push("UNUSUAL PATH".into());
-    }
-    if repeats.contains(&name) {
-        score += 20;
-        badges.push("MULTIPLE".into());
-    }
-    if row.wow64 == Some(true) {
-        badges.push("WOW64".into());
-    }
-    if row.exit_time.as_deref().is_some_and(|t| !t.trim().is_empty()) {
-        badges.push("EXIT".into());
-    }
-
-    let pid = row.pid;
-    let inj_count = findings.iter().filter(|f| f.pid == pid).count();
-    if inj_count > 0 {
-        score += 10 + (inj_count.min(5) as i32) * 5;
-        badges.push("INJECTION".into());
-    }
-    let ldr_count = ldr
-        .iter()
-        .filter(|row| row.pid == pid && interesting_ldr(row))
-        .count();
-    if ldr_count > 0 {
-        score += 12 + (ldr_count.min(3) as i32) * 4;
-        badges.push("LOADER".into());
-    }
-    let outbound = connections
-        .iter()
-        .filter(|c| {
-            c.pid == pid
-                && c.foreign_addr
-                    .as_deref()
-                    .is_some_and(|a| !a.is_empty() && a != "*" && a != "0.0.0.0")
-        })
-        .count();
-    if outbound > 0 && score > 0 {
-        score += 8 + outbound.min(3) as i32 * 2;
-        badges.push("NETWORK".into());
-    } else if outbound > 3 {
-        score += 5;
-        badges.push("NETWORK".into());
-    }
-
-    (score, badges)
+/// Join an evidence row to its process, keeping how certain the match is.
+fn link_edge(kind: &str, from: &str, to: &str, score: i32, link: &ProcessLink) -> TraceEdge {
+    let id = crate::evidence::assertion_id(
+        kind,
+        RULESET_VERSION,
+        &[from.to_string(), to.to_string()],
+        "{}",
+    );
+    edge_with(
+        id,
+        kind,
+        from.into(),
+        to.into(),
+        score,
+        "plugin_row",
+        &link.confidence,
+        link.note.clone(),
+    )
 }
 
 /// Build the Memory Trace graph from a case snapshot.
@@ -372,70 +220,49 @@ pub fn build_trace_graph_from_snapshot(snap: &Snapshot, generated_by: &str) -> T
         .as_ref()
         .map(|img| img.sha256.clone())
         .unwrap_or_else(|| "no-image".into());
-    let repeats = singleton_repeats(&snap.processes);
+    let plugin = |key: &str, fallback: &str| -> Option<String> {
+        snap.datasets
+            .iter()
+            .find(|dataset| dataset.key == key)
+            .and_then(|dataset| dataset.plugin.clone())
+            .or_else(|| Some(fallback.into()))
+    };
     let mut nodes = Vec::new();
     let mut edges = Vec::new();
-    // PID -> first process observation id (PID reuse keeps distinct obs ids; edges use first match)
-    let mut proc_ids: BTreeMap<i64, String> = BTreeMap::new();
-    let mut proc_by_offset: BTreeMap<String, String> = BTreeMap::new();
+    let mut notes = Vec::new();
 
     for row in &snap.processes {
-        let Some(pid) = row.pid else { continue };
-        let args = cmdline_for(&snap.command_lines, Some(pid));
-        let (score, badges) = score_process(
-            row,
-            &args,
-            &repeats,
-            &snap.findings,
-            &snap.ldr_modules,
-            &snap.connections,
-        );
-        let (id, legacy) = process_obs_id(&image, row);
-        proc_ids.entry(pid).or_insert_with(|| id.clone());
-        if let Some(off) = row.offset.as_deref() {
-            proc_by_offset.insert(off.to_ascii_lowercase(), id.clone());
-        }
-        let detail = if args.is_empty() {
-            "Command line not in memory.".into()
+        let (Some(pid), Some(id)) = (row.pid, row.observation_id.as_deref()) else { continue };
+        let (key, fallback) = if row.hidden {
+            ("psxview", "windows.malware.psxview")
         } else {
-            args.clone()
+            ("processes", "windows.pslist")
         };
         nodes.push(TraceNode {
-            id,
-            kind: "process".into(),
-            label: format!("{} ({pid})", row.name.as_deref().unwrap_or("process")),
             pid: Some(pid),
-            score,
-            badges,
-            detail,
-            source_plugin: Some("windows.pslist".into()),
-            source_job_kind: Some("processes".into()),
-            record_ref: Some(format!("process:{}", legacy.trim_start_matches("proc:"))),
-            legacy_id: Some(legacy),
-            resolution_status: Some("resolved".into()),
+            score: row.score,
+            badges: row.flags.iter().map(|flag| flag.label.clone()).collect(),
+            detail: row
+                .command_line
+                .clone()
+                .unwrap_or_else(|| "Command line not in memory.".into()),
+            source_plugin: plugin(key, fallback),
+            source_job_kind: Some(key.into()),
+            ..node(
+                id,
+                "process",
+                format!("{} ({pid})", row.name.as_deref().unwrap_or("process")),
+                format!("proc:{pid}"),
+            )
         });
-    }
-
-    for row in &snap.processes {
-        let (Some(pid), Some(ppid)) = (row.pid, row.ppid) else {
-            continue;
-        };
-        if pid == ppid {
-            continue;
-        }
-        if let (Some(child), Some(parent)) = (proc_ids.get(&pid), proc_ids.get(&ppid)) {
-            let params = serde_json::json!({"ppid": ppid, "pid": pid}).to_string();
-            let aid = crate::evidence::assertion_id(
-                "spawned",
-                RULESET_VERSION,
-                &[parent.clone(), child.clone()],
-                &params,
-            );
+        if let Some(parent) = &row.parent_id {
+            let params = serde_json::json!({"ppid": row.ppid, "pid": pid}).to_string();
+            let ids = [parent.clone(), id.to_string()];
             edges.push(edge_with(
-                aid,
+                crate::evidence::assertion_id("spawned", RULESET_VERSION, &ids, &params),
                 "spawned",
                 parent.clone(),
-                child.clone(),
+                id.into(),
                 0,
                 "process_tree",
                 "direct",
@@ -445,341 +272,228 @@ pub fn build_trace_graph_from_snapshot(snap: &Snapshot, generated_by: &str) -> T
     }
 
     for (index, row) in snap.connections.iter().enumerate() {
-        let (id, legacy) = connection_obs_id(&image, row, index);
-        let foreign = match (row.foreign_addr.as_deref(), row.foreign_port) {
+        let Some(id) = row.observation_id.as_deref() else { continue };
+        let endpoint = |addr: Option<&str>, port: Option<i64>| match (addr, port) {
+            (Some(addr), Some(port)) if addr.contains(':') => format!("[{addr}]:{port}"),
             (Some(addr), Some(port)) => format!("{addr}:{port}"),
             (Some(addr), None) => addr.to_string(),
             _ => "unknown".into(),
         };
-        let label = format!(
-            "{} {} {}",
-            row.proto.as_deref().unwrap_or("net"),
-            row.state.as_deref().unwrap_or(""),
-            foreign
-        );
-        let mut score = 2;
-        if row
-            .foreign_addr
-            .as_deref()
-            .is_some_and(|a| !a.is_empty() && a != "*" && !a.starts_with("127."))
-        {
-            score = 8;
-        }
+        let local = endpoint(row.local_addr.as_deref(), row.local_port);
+        let foreign = endpoint(row.foreign_addr.as_deref(), row.foreign_port);
+        let proto = row.proto.as_deref().unwrap_or("net");
+        let state = row.state.as_deref().unwrap_or("");
+        let scope = row.scope.as_deref().unwrap_or("unknown");
+        let label = if scope == "listening" {
+            format!("{proto} listening on {local}")
+        } else {
+            format!("{proto} {state} {foreign}")
+        };
+        let score = rules::connection_score(scope);
         nodes.push(TraceNode {
-            id: id.clone(),
-            kind: "connection".into(),
-            label: label.trim().to_string(),
             pid: row.pid,
             score,
-            badges: Vec::new(),
-            detail: format!(
-                "{} -> {}",
-                match (row.local_addr.as_deref(), row.local_port) {
-                    (Some(a), Some(p)) => format!("{a}:{p}"),
-                    (Some(a), None) => a.to_string(),
-                    _ => "?".into(),
-                },
-                foreign
-            ),
-            source_plugin: Some("windows.netscan".into()),
+            detail: format!("{local} -> {foreign} ({scope})"),
+            source_plugin: plugin("network", "windows.netscan"),
             source_job_kind: Some("network".into()),
-            record_ref: Some(legacy.clone()),
-            legacy_id: Some(legacy),
-            resolution_status: Some("resolved".into()),
+            ..node(id, "connection", squeeze(&label), format!("conn:{index}"))
         });
-        if let Some(pid) = row.pid {
-            if let Some(proc) = proc_ids.get(&pid) {
-                let params = serde_json::json!({"pid": pid}).to_string();
-                let aid = crate::evidence::assertion_id(
-                    "connected",
-                    RULESET_VERSION,
-                    &[proc.clone(), id.clone()],
-                    &params,
-                );
-                edges.push(edge_with(
-                    aid,
-                    "connected",
-                    proc.clone(),
-                    id,
-                    score,
-                    "plugin_row",
-                    "direct",
-                    None,
-                ));
-            }
+        if let Some(link) = &row.link {
+            edges.push(link_edge("connected", &link.id, id, score, link));
         }
     }
 
     for row in &snap.findings {
-        let Some(pid) = row.pid else { continue };
+        let Some(id) = row.observation_id.as_deref() else { continue };
         let start = row.start_vpn.as_deref().unwrap_or("?");
-        let (id, legacy) = injection_obs_id(&image, row);
-        let mut score = 20;
-        let prot = row.protection.as_deref().unwrap_or("").to_ascii_uppercase();
-        if prot.contains("EXECUTE") && prot.contains("WRITE") {
-            score = 35;
-        }
+        let score = rules::score(&row.flags);
+        let reason = row.flags.first().map(|flag| flag.reason.as_str()).unwrap_or("");
         nodes.push(TraceNode {
-            id: id.clone(),
-            kind: "injection".into(),
-            label: format!(
-                "Injection {} {}",
-                row.process.as_deref().unwrap_or("process"),
-                start
-            ),
-            pid: Some(pid),
-            score,
-            badges: vec!["INJECTION".into()],
-            detail: format!(
-                "{} {} {}",
-                row.protection.as_deref().unwrap_or(""),
-                row.tag.as_deref().unwrap_or(""),
-                row.preview.as_deref().unwrap_or("")
-            )
-            .trim()
-            .to_string(),
-            source_plugin: Some("windows.malfind".into()),
-            source_job_kind: Some("injections".into()),
-            record_ref: Some(legacy.clone()),
-            legacy_id: Some(legacy),
-            resolution_status: Some("resolved".into()),
-        });
-        if let Some(proc) = proc_ids.get(&pid) {
-            let params = serde_json::json!({"start": start}).to_string();
-            let aid = crate::evidence::assertion_id(
-                "injected_in",
-                RULESET_VERSION,
-                &[id.clone(), proc.clone()],
-                &params,
-            );
-            edges.push(edge_with(
-                aid,
-                "injected_in",
-                id,
-                proc.clone(),
-                score,
-                "plugin_row",
-                "direct",
-                None,
-            ));
-        }
-    }
-    let _ = proc_by_offset; // reserved for offset-accurate process linking
-
-    for (index, row) in snap.persistence.iter().enumerate() {
-        let (id, legacy) = persistence_obs_id(&image, row, index);
-        let label = format!(
-            "{} {}",
-            row.kind,
-            row.name.as_deref().unwrap_or(row.path.as_deref().unwrap_or("item"))
-        );
-        let score = match row.kind.as_str() {
-            "runkey" | "scheduled_task" | "shellbag" => 12,
-            _ => 8,
-        };
-        nodes.push(TraceNode {
-            id: id.clone(),
-            kind: "persistence".into(),
-            label,
             pid: row.pid,
             score,
-            badges: vec!["PERSIST".into()],
-            detail: row
-                .detail
-                .clone()
-                .or_else(|| row.path.clone())
-                .unwrap_or_default(),
-            source_plugin: Some("persistence".into()),
-            source_job_kind: Some("persistence".into()),
-            record_ref: Some(legacy.clone()),
-            legacy_id: Some(legacy),
-            resolution_status: Some("resolved".into()),
+            badges: vec!["INJECTION".into()],
+            detail: squeeze(&format!(
+                "{} {} {reason}",
+                row.protection.as_deref().unwrap_or(""),
+                row.tag.as_deref().unwrap_or("")
+            )),
+            source_plugin: plugin("injections", "windows.malware.malfind"),
+            source_job_kind: Some("injections".into()),
+            ..node(
+                id,
+                "injection",
+                format!("Injection {} {start}", row.process.as_deref().unwrap_or("process")),
+                format!("inj:{}:{start}", row.pid.unwrap_or(0)),
+            )
         });
-        if let Some(pid) = row.pid {
-            if let Some(proc) = proc_ids.get(&pid) {
-                let params = serde_json::json!({"index": index}).to_string();
-                let aid = crate::evidence::assertion_id(
-                    "persists_via",
-                    RULESET_VERSION,
-                    &[proc.clone(), id.clone()],
-                    &params,
-                );
-                edges.push(edge_with(
-                    aid,
-                    "persists_via",
-                    proc.clone(),
-                    id.clone(),
-                    score,
-                    "plugin_row",
-                    "direct",
-                    None,
-                ));
+        if let Some(link) = &row.link {
+            edges.push(link_edge("injected_in", id, &link.id, score, link));
+        }
+    }
+
+    // Programs that appear both in a persistence entry and as a running process.
+    let mut running: HashMap<String, Vec<&str>> = HashMap::new();
+    for row in &snap.processes {
+        if let (Some(exe), Some(id)) = (row.exe_path.as_deref(), row.observation_id.as_deref()) {
+            let path = rules::normalize_path(exe);
+            if path.contains('\\') {
+                running.entry(path).or_default().push(id);
             }
         }
-        if let Some(path) = row.path.as_deref().or(row.detail.as_deref()) {
-            let path_l = path.to_ascii_lowercase();
-            let leaf = path_l
-                .rsplit(['\\', '/'])
-                .next()
-                .unwrap_or("")
-                .to_string();
-            if leaf.len() > 3 {
-                for proc in &snap.processes {
-                    let Some(pid) = proc.pid else { continue };
-                    let args = cmdline_for(&snap.command_lines, Some(pid)).to_ascii_lowercase();
-                    if args.contains(&leaf) {
-                        if let Some(proc_id) = proc_ids.get(&pid) {
-                            let params = serde_json::json!({"leaf": leaf, "pid": pid}).to_string();
-                            let aid = crate::evidence::assertion_id(
-                                "touched_path",
-                                RULESET_VERSION,
-                                &[id.clone(), proc_id.clone()],
-                                &params,
-                            );
-                            edges.push(edge_with(
-                                aid,
-                                "touched_path",
-                                id.clone(),
-                                proc_id.clone(),
-                                10,
-                                "heuristic_path_match",
-                                "candidate",
-                                Some(format!("path leaf match: {leaf}")),
-                            ));
-                        }
-                    }
-                }
-            }
+    }
+    for (index, row) in snap.persistence.iter().enumerate() {
+        let Some(id) = row.observation_id.as_deref() else { continue };
+        let autostart = matches!(row.kind.as_str(), "service" | "task" | "run");
+        let score = match row.kind.as_str() {
+            "run" | "task" => 12,
+            "service" => 8,
+            _ => 4,
+        };
+        let key = match row.kind.as_str() {
+            "service" => "services",
+            "task" => "tasks",
+            "run" => "runkeys",
+            "shellbag" => "shellbags",
+            other => other,
+        };
+        nodes.push(TraceNode {
+            pid: row.pid,
+            score,
+            badges: vec![if autostart { "PERSIST" } else { "ACTIVITY" }.into()],
+            detail: row.path.clone().or_else(|| row.detail.clone()).unwrap_or_default(),
+            source_plugin: plugin(key, key),
+            source_job_kind: Some(key.into()),
+            ..node(
+                id,
+                "persistence",
+                format!(
+                    "{} {}",
+                    row.kind,
+                    row.name.as_deref().or(row.path.as_deref()).unwrap_or("item")
+                ),
+                format!("persist:{index}"),
+            )
+        });
+        if let Some(link) = &row.link {
+            edges.push(link_edge("persists_via", &link.id, id, score, link));
+            continue;
+        }
+        let Some(program) = row.path.as_deref().and_then(rules::executable_path) else { continue };
+        let program = rules::normalize_path(&program);
+        let matches = running.get(&program).map(Vec::as_slice).unwrap_or(&[]);
+        // Shared hosts such as svchost.exe match many processes and prove nothing.
+        if matches.len() > 5 {
+            continue;
+        }
+        for process in matches {
+            let params = serde_json::json!({"path": program}).to_string();
+            let ids = [id.to_string(), process.to_string()];
+            edges.push(edge_with(
+                crate::evidence::assertion_id("touched_path", RULESET_VERSION, &ids, &params),
+                "touched_path",
+                id.into(),
+                (*process).into(),
+                10,
+                "path_match",
+                "candidate",
+                Some(format!("same program path: {program}")),
+            ));
         }
     }
 
     for (index, row) in snap.console_text.iter().enumerate() {
-        let (id, legacy) = console_obs_id(&image, row, index);
-        let text = truncate(&row.text, 120);
+        let Some(id) = row.observation_id.as_deref() else { continue };
         nodes.push(TraceNode {
-            id: id.clone(),
-            kind: "console".into(),
-            label: format!(
-                "Console {} {}",
-                row.process.as_deref().unwrap_or("process"),
-                truncate(&row.text, 40)
-            ),
             pid: row.pid,
             score: 10,
             badges: vec!["CONSOLE".into()],
-            detail: text,
-            source_plugin: Some("consoles".into()),
+            detail: truncate(&row.text, 120),
+            source_plugin: plugin("consoles", "windows.consoles"),
             source_job_kind: Some("consoles".into()),
-            record_ref: Some(legacy.clone()),
-            legacy_id: Some(legacy),
-            resolution_status: Some("resolved".into()),
+            ..node(
+                id,
+                "console",
+                format!(
+                    "Console {} {}",
+                    row.process.as_deref().unwrap_or("process"),
+                    truncate(&row.text, 40)
+                ),
+                format!("console:{index}"),
+            )
         });
-        if let Some(pid) = row.pid {
-            if let Some(proc) = proc_ids.get(&pid) {
-                let params = serde_json::json!({"index": index}).to_string();
-                let aid = crate::evidence::assertion_id(
-                    "executed",
-                    RULESET_VERSION,
-                    &[proc.clone(), id.clone()],
-                    &params,
-                );
-                edges.push(edge_with(
-                    aid,
-                    "executed",
-                    proc.clone(),
-                    id,
-                    10,
-                    "plugin_row",
-                    "direct",
-                    None,
-                ));
-            }
+        if let Some(link) = &row.link {
+            edges.push(link_edge("executed", &link.id, id, 10, link));
         }
     }
 
-    for (index, row) in snap.files.iter().enumerate().take(200) {
-        let name = row.name.as_deref().unwrap_or("file");
-        let lower = name.to_ascii_lowercase();
-        if !(lower.ends_with(".exe")
-            || lower.ends_with(".dll")
-            || lower.ends_with(".ps1")
-            || lower.ends_with(".bat")
-            || lower.ends_with(".cmd"))
-        {
-            continue;
-        }
-        let (id, legacy) = file_obs_id(&image, row, index);
+    let files: Vec<_> = snap
+        .files
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.name.as_deref().is_some_and(program_in_user_folder))
+        .collect();
+    if !snap.files.is_empty() {
+        notes.push(format!(
+            "Files: {} of {} are shown. Trace includes programs and scripts in user-writable folders. The Files view lists every file.",
+            files.len().min(NODE_LIMIT),
+            snap.files.len()
+        ));
+    }
+    for (index, row) in files.into_iter().take(NODE_LIMIT) {
+        let Some(id) = row.observation_id.as_deref() else { continue };
         nodes.push(TraceNode {
-            id,
-            kind: "file".into(),
-            label: name.to_string(),
-            pid: None,
             score: 3,
-            badges: Vec::new(),
             detail: row.offset.clone().unwrap_or_default(),
-            source_plugin: Some("filescan".into()),
+            source_plugin: plugin("filescan", "filescan"),
             source_job_kind: Some("filescan".into()),
-            record_ref: Some(legacy.clone()),
-            legacy_id: Some(legacy),
-            resolution_status: Some("resolved".into()),
+            ..node(id, "file", row.name.clone().unwrap_or_default(), format!("file:{index}"))
         });
     }
 
-    for (index, row) in snap
+    let loader: Vec<_> = snap
         .ldr_modules
         .iter()
-        .filter(|row| interesting_ldr(row))
         .enumerate()
-        .take(40)
-    {
-        let Some(pid) = row.pid else { continue };
-        let (id, legacy) = ldr_obs_id(&image, row, index);
+        .filter(|(_, row)| row.flags.iter().any(notable))
+        .collect();
+    if loader.len() > NODE_LIMIT {
+        notes.push(format!(
+            "Loader: {NODE_LIMIT} of {} flagged modules are shown. The Loader view lists all of them.",
+            loader.len()
+        ));
+    }
+    for (index, row) in loader.into_iter().take(NODE_LIMIT) {
+        let Some(id) = row.observation_id.as_deref() else { continue };
+        let score = rules::score(&row.flags);
         nodes.push(TraceNode {
-            id: id.clone(),
-            kind: "loader".into(),
-            label: format!(
-                "Loader {} {}",
-                row.process.as_deref().unwrap_or("process"),
-                row.mapped_path.as_deref().unwrap_or("?")
-            ),
-            pid: Some(pid),
-            score: 14,
+            pid: row.pid,
+            score,
             badges: vec!["LOADER".into()],
-            detail: format!(
-                "InLoad={} InInit={} InMem={}",
-                row.in_load.unwrap_or(false),
-                row.in_init.unwrap_or(false),
-                row.in_mem.unwrap_or(false)
-            ),
-            source_plugin: Some("windows.ldrmodules".into()),
+            detail: row.flags.first().map(|flag| flag.reason.clone()).unwrap_or_default(),
+            source_plugin: plugin("ldrmodules", "windows.malware.ldrmodules"),
             source_job_kind: Some("ldrmodules".into()),
-            record_ref: Some(legacy.clone()),
-            legacy_id: Some(legacy),
-            resolution_status: Some("resolved".into()),
-        });
-        if let Some(proc) = proc_ids.get(&pid) {
-            let params = serde_json::json!({"base": row.base}).to_string();
-            let aid = crate::evidence::assertion_id(
-                "loaded",
-                RULESET_VERSION,
-                &[proc.clone(), id.clone()],
-                &params,
-            );
-            edges.push(edge_with(
-                aid,
-                "loaded",
-                proc.clone(),
+            ..node(
                 id,
-                14,
-                "plugin_row",
-                "direct",
-                None,
-            ));
+                "loader",
+                format!(
+                    "Loader {} {}",
+                    row.process.as_deref().unwrap_or("process"),
+                    row.mapped_path.as_deref().unwrap_or("no file")
+                ),
+                format!("ldr:{}:{index}", row.pid.unwrap_or(0)),
+            )
+        });
+        if let Some(link) = &row.link {
+            edges.push(link_edge("loaded", &link.id, id, score, link));
         }
     }
 
     nodes.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+    // Identical plugin rows share one id and one node.
+    let mut seen = HashSet::new();
+    nodes.retain(|node| seen.insert(node.id.clone()));
     edges.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+    edges.dedup_by(|a, b| a.id == b.id);
 
     let mut graph = TraceGraph {
         trace_graph_format_version: TRACE_GRAPH_FORMAT_VERSION,
@@ -789,6 +503,7 @@ pub fn build_trace_graph_from_snapshot(snap: &Snapshot, generated_by: &str) -> T
         ruleset_version: RULESET_VERSION.into(),
         image_sha256: image,
         input_run_ids: Vec::new(),
+        notes,
         nodes,
         edges,
     };
@@ -796,11 +511,26 @@ pub fn build_trace_graph_from_snapshot(snap: &Snapshot, generated_by: &str) -> T
     graph
 }
 
+fn program_in_user_folder(name: &str) -> bool {
+    let path = rules::normalize_path(name);
+    let program = [".exe", ".dll", ".sys", ".scr", ".ps1", ".bat", ".cmd", ".vbs", ".js", ".hta", ".lnk"]
+        .iter()
+        .any(|extension| path.ends_with(extension));
+    program
+        && [r"\users\", r"\documents and settings\", r"\temp\", r"\programdata\", r"\$recycle.bin\", r"\recycler\", r"\perflogs\"]
+            .iter()
+            .any(|folder| path.contains(folder))
+}
+
+fn squeeze(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn graph_hash(graph: &TraceGraph) -> String {
     let mut hasher = Sha256::new();
     let payload = serde_json::json!({
-        "nodes": graph.nodes.iter().map(|n| &n.id).collect::<Vec<_>>(),
-        "edges": graph.edges.iter().map(|e| &e.id).collect::<Vec<_>>(),
+        "nodes": graph.nodes.iter().map(|n| (&n.id, n.score, &n.badges)).collect::<Vec<_>>(),
+        "edges": graph.edges.iter().map(|e| (&e.id, &e.confidence_class)).collect::<Vec<_>>(),
         "format": graph.trace_graph_format_version,
         "ruleset": graph.ruleset_version,
         "image": graph.image_sha256,
@@ -830,12 +560,10 @@ pub fn build_case_brief_from_snapshot(
     generated_by: &str,
 ) -> CaseBrief {
     let jobs_run: Vec<String> = snap
-        .jobs
+        .coverage
         .iter()
-        .filter(|job| job.status == "succeeded")
-        .map(|job| job.kind.clone())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
+        .filter(|item| matches!(item.status.as_str(), "found" | "empty"))
+        .map(|item| item.key.clone())
         .collect();
 
     let gaps = detect_gaps(snap);
@@ -869,68 +597,48 @@ pub fn build_case_brief_from_snapshot(
 }
 
 pub fn detect_gaps(snap: &Snapshot) -> Vec<GapHint> {
+    const WANTED: &[(&str, &str, &str, &str)] = &[
+        ("processes", "no_processes", "Processes", "processes"),
+        ("psxview", "no_hidden_scan", "Hidden process check", "processes"),
+        ("cmdline", "no_command_lines", "Command lines", "cmdline"),
+        ("network", "no_network", "Network", "network"),
+        ("injections", "no_injections", "Injections", "injections"),
+        ("ldrmodules", "no_loader", "Loader anomalies", "ldrmodules"),
+        ("services", "no_services", "Services", "persistence"),
+        ("tasks", "no_tasks", "Scheduled tasks", "persistence"),
+        ("runkeys", "no_run_keys", "Run keys", "persistence"),
+        ("consoles", "no_consoles", "Console text", "consoles"),
+    ];
     let mut gaps = Vec::new();
-    let succeeded: BTreeSet<_> = snap
-        .jobs
-        .iter()
-        .filter(|j| j.status == "succeeded")
-        .map(|j| j.kind.as_str())
-        .collect();
-
-    if snap.processes.is_empty() {
+    for (key, id, label, suggest) in WANTED {
+        let Some(item) = snap.coverage.iter().find(|item| item.key == *key) else { continue };
+        let message = match item.status.as_str() {
+            "not_run" => format!("{label} has not been run."),
+            "failed" | "interrupted" if item.earlier_rows => format!(
+                "The latest {label} run did not finish. The rows shown are from an earlier run."
+            ),
+            "failed" | "interrupted" => format!("The latest {label} run did not finish."),
+            _ => continue,
+        };
         gaps.push(GapHint {
-            id: "no_processes".into(),
-            message: "No process list yet. Run Read processes.".into(),
-            suggest_plugin: Some("processes".into()),
+            id: (*id).into(),
+            message,
+            suggest_plugin: Some((*suggest).into()),
         });
     }
-    if snap.connections.is_empty() && !succeeded.contains("network") && !succeeded.contains("connscan")
-    {
-        gaps.push(GapHint {
-            id: "no_network".into(),
-            message: "No network rows. Run Network (or connscan on XP/2003).".into(),
-            suggest_plugin: Some("network".into()),
-        });
-    }
-    if snap.findings.is_empty() && !succeeded.contains("injections") {
-        gaps.push(GapHint {
-            id: "no_injections".into(),
-            message: "No injection findings. Run Injections (malfind).".into(),
-            suggest_plugin: Some("injections".into()),
-        });
-    }
-    if snap.persistence.is_empty() && !succeeded.contains("persistence") {
-        gaps.push(GapHint {
-            id: "no_persistence".into(),
-            message: "No persistence rows. Run Persistence.".into(),
-            suggest_plugin: Some("persistence".into()),
-        });
-    }
-    if snap.console_text.is_empty() && !succeeded.contains("consoles") {
-        gaps.push(GapHint {
-            id: "no_consoles".into(),
-            message: "No console text. Run Console text.".into(),
-            suggest_plugin: Some("consoles".into()),
-        });
-    }
-    if snap.ldr_modules.is_empty() && !succeeded.contains("ldrmodules") {
-        gaps.push(GapHint {
-            id: "no_loader".into(),
-            message: "No loader modules. Run Loader anomalies.".into(),
-            suggest_plugin: Some("ldrmodules".into()),
-        });
-    }
-    let malfind_pids: BTreeSet<_> = snap
+    let loaded: BTreeSet<i64> = snap.vad_pids.iter().copied().collect();
+    let missing: BTreeSet<i64> = snap
         .findings
         .iter()
-        .filter_map(|f| f.pid)
+        .filter_map(|finding| finding.pid)
+        .filter(|pid| !loaded.contains(pid))
         .collect();
-    if !malfind_pids.is_empty() {
+    if !missing.is_empty() {
         gaps.push(GapHint {
             id: "vad_followup".into(),
             message: format!(
-                "{} process(es) have injection hits. Load VADs for those PIDs from the detail pane.",
-                malfind_pids.len()
+                "{} process(es) with injection hits have no memory ranges loaded. Load them from the process details.",
+                missing.len()
             ),
             suggest_plugin: Some("vadinfo".into()),
         });
@@ -938,54 +646,46 @@ pub fn detect_gaps(snap: &Snapshot) -> Vec<GapHint> {
     gaps
 }
 
-/// Auto-expand an evidence thread from a seed node id.
+/// First steps of a thread: the seed, what is linked to it directly, and the
+/// processes that led to it. It does not follow links further, because every
+/// process is connected to every other one through its ancestors.
 pub fn expand_thread_from_seed(graph: &TraceGraph, seed_id: &str) -> Vec<EvidenceThreadStep> {
-    let mut steps = Vec::new();
+    let mut steps: Vec<EvidenceThreadStep> = Vec::new();
     let mut seen = BTreeSet::new();
-    let priority = [
-        "spawned",
-        "executed",
-        "connected",
-        "persists_via",
-        "touched_path",
-        "injected_in",
-        "loaded",
-    ];
-
-    fn push_step(steps: &mut Vec<EvidenceThreadStep>, seen: &mut BTreeSet<String>, id: &str) {
+    let mut push = |id: &str, edge: Option<&TraceEdge>| {
         if seen.insert(id.to_string()) {
+            let uncertain = edge.is_some_and(|edge| edge.confidence_class.as_deref() == Some("candidate"));
             steps.push(EvidenceThreadStep {
                 evidence_id: id.to_string(),
-                note: None,
+                note: uncertain.then(|| "Uncertain link".to_string()),
                 status: "active".into(),
             });
         }
-    }
-
-    push_step(&mut steps, &mut seen, seed_id);
-
-    // Prefer neighbors of seed, then walk a limited BFS by edge priority
-    let mut frontier = vec![seed_id.to_string()];
-    while let Some(current) = frontier.pop() {
-        if steps.len() >= 24 {
-            break;
+    };
+    push(seed_id, None);
+    let mut processes = vec![seed_id.to_string()];
+    for edge in &graph.edges {
+        let other = if edge.from == seed_id {
+            &edge.to
+        } else if edge.to == seed_id {
+            &edge.from
+        } else {
+            continue;
+        };
+        push(other, Some(edge));
+        if edge.kind != "spawned" {
+            processes.push(other.clone());
         }
-        for kind in priority {
-            for edge in graph.edges.iter().filter(|e| e.kind == kind) {
-                let next = if edge.from == current {
-                    Some(edge.to.clone())
-                } else if edge.to == current {
-                    Some(edge.from.clone())
-                } else {
-                    None
-                };
-                if let Some(next) = next {
-                    if !seen.contains(&next) {
-                        push_step(&mut steps, &mut seen, &next);
-                        frontier.push(next);
-                    }
-                }
-            }
+    }
+    // Follow parents upward only, so siblings stay out.
+    let mut visited = BTreeSet::new();
+    while let Some(current) = processes.pop() {
+        if !visited.insert(current.clone()) {
+            continue;
+        }
+        for edge in graph.edges.iter().filter(|edge| edge.kind == "spawned" && edge.to == current) {
+            push(&edge.from, Some(edge));
+            processes.push(edge.from.clone());
         }
     }
     steps
@@ -1047,15 +747,18 @@ pub fn load_case_brief(case: &Case) -> Result<Option<CaseBrief>, CaseError> {
 }
 
 pub fn build_and_persist(case: &Case) -> Result<(TraceGraph, CaseBrief), CaseError> {
-    let mut graph = build_trace_graph(case)?;
-    if let Ok(runs) = case.list_analysis_runs() {
-        graph.input_run_ids = runs
-            .into_iter()
-            .filter(|r| r.outcome == "succeeded")
-            .map(|r| r.id)
-            .collect();
-    }
-    let brief = build_case_brief(case, &graph)?;
+    // List runs before reading rows. A run that ends in between then shows up
+    // as newer than the graph instead of being counted as included.
+    let input_run_ids = case
+        .current_runs()?
+        .into_iter()
+        .filter(|run| run.outcome == "succeeded")
+        .map(|run| run.id)
+        .collect();
+    let snap = case.snapshot()?;
+    let mut graph = build_trace_graph_from_snapshot(&snap, app_version());
+    graph.input_run_ids = input_run_ids;
+    let brief = build_case_brief_from_snapshot(&snap, &graph, app_version());
     persist_trace_artifacts(case, &graph, &brief)?;
     let _ = case.append_audit(
         "graph_build",
@@ -1210,38 +913,12 @@ pub fn render_deterministic_report(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::case::ProcessRow;
 
     #[test]
-    fn scores_hidden_and_unusual() {
-        let processes = vec![ProcessRow {
-            pid: Some(100),
-            ppid: Some(4),
-            name: Some("svchost.exe".into()),
-            offset: None,
-            threads: None,
-            handles: None,
-            session: None,
-            wow64: Some(false),
-            create_time: None,
-            exit_time: None,
-            source: None,
-            raw_json: None,
-            hidden: true,
-        }];
-        let args = r"C:\Users\bob\AppData\Local\Temp\svchost.exe";
-        let repeats = singleton_repeats(&processes);
-        let (score, badges) = score_process(
-            &processes[0],
-            args,
-            &repeats,
-            &[],
-            &[],
-            &[],
-        );
-        assert!(score >= 40);
-        assert!(badges.iter().any(|b| b == "HIDDEN"));
-        assert!(unusual_path(args));
-        assert!(unexpected_location(Some("svchost.exe"), args));
+    fn only_programs_in_user_folders_become_file_nodes() {
+        assert!(program_in_user_folder(r"\Device\HarddiskVolume2\Users\a\Downloads\x.exe"));
+        assert!(program_in_user_folder(r"\Users\a\AppData\Local\Temp\run.ps1"));
+        assert!(!program_in_user_folder(r"\Windows\System32\kernel32.dll"));
+        assert!(!program_in_user_folder(r"\Users\a\notes.txt"));
     }
 }

@@ -5,10 +5,10 @@ use rusqlite::Connection;
 use crate::case::CaseError;
 
 /// Current schema version written by this build.
-pub const USER_VERSION: i32 = 3;
+pub const USER_VERSION: i32 = 4;
 
 /// Case format string after successful migration to USER_VERSION.
-pub const CASE_FORMAT_CURRENT: &str = "3";
+pub const CASE_FORMAT_CURRENT: &str = "4";
 
 pub fn current_user_version(conn: &Connection) -> Result<i32, CaseError> {
     let v: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -41,6 +41,10 @@ pub fn migrate(conn: &Connection) -> Result<i32, CaseError> {
         if version < 3 {
             migrate_to_v3(conn)?;
             version = 3;
+        }
+        if version < 4 {
+            migrate_to_v4(conn)?;
+            version = 4;
         }
         conn.pragma_update(None, "user_version", version)?;
         Ok(version)
@@ -223,6 +227,29 @@ fn migrate_to_v3(conn: &Connection) -> Result<(), CaseError> {
     add_column_if_missing(conn, "evidence_threads", "tombstoned", "INTEGER NOT NULL DEFAULT 0")?;
     add_column_if_missing(conn, "evidence_threads", "current_revision", "INTEGER NOT NULL DEFAULT 1")?;
 
+    Ok(())
+}
+
+/// Source run per dataset, normalized event times, and separate injection fields.
+fn migrate_to_v4(conn: &Connection) -> Result<(), CaseError> {
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS dataset_runs (
+            key TEXT PRIMARY KEY,
+            run_id INTEGER,
+            plugin TEXT,
+            row_count INTEGER NOT NULL DEFAULT 0,
+            stored_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS vads_pid ON vads(pid);
+        CREATE INDEX IF NOT EXISTS dlls_pid ON dlls(pid);
+        "#,
+    )?;
+    add_column_if_missing(conn, "findings", "disasm", "TEXT")?;
+    add_column_if_missing(conn, "findings", "notes", "TEXT")?;
+    add_column_if_missing(conn, "persistence", "at_meaning", "TEXT")?;
+    add_column_if_missing(conn, "timeline", "sort_at", "TEXT")?;
+    add_column_if_missing(conn, "timeline", "meaning", "TEXT")?;
     Ok(())
 }
 

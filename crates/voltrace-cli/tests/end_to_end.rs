@@ -1,0 +1,400 @@
+//! Drives the real CLI against a stand-in for Volatility 3 that replays fixed
+//! output. Column names match Volatility 3 2.28.
+#![cfg(unix)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+use voltrace_core::{load_trace_graph, Case, Snapshot};
+
+const FAKE_VOLATILITY: &str = r#"#!/bin/sh
+here=$(dirname "$0")
+plugin=""
+key=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    windows.*) plugin="$1" ;;
+    --key) shift; key=".$(printf '%s' "$1" | tr '\\' '_')" ;;
+  esac
+  shift
+done
+file="$here/$plugin$key.json"
+if [ -f "$here/$plugin.fail" ]; then echo "Unable to validate the plugin requirements" >&2; exit 1; fi
+if [ ! -f "$file" ]; then
+  if [ -n "$key" ]; then file="$here/empty.json"; else
+    echo "volatility: error: argument PLUGIN: invalid choice $plugin (choose from windows.pslist)" >&2; exit 2
+  fi
+fi
+echo "Volatility 3 Framework 2.28.0"
+echo
+cat "$file"
+"#;
+
+struct Lab {
+    dir: tempfile::TempDir,
+}
+
+impl Lab {
+    fn new() -> Self {
+        let lab = Self { dir: tempfile::tempdir().unwrap() };
+        fs::create_dir(lab.path("fake")).unwrap();
+        fs::write(lab.path("fake/vol"), FAKE_VOLATILITY).unwrap();
+        fs::set_permissions(lab.path("fake/vol"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(lab.path("image.raw"), vec![7u8; 4096]).unwrap();
+        for (plugin, json) in FIXTURES {
+            lab.plugin(plugin, json);
+        }
+        lab.ok(&["create", "case"]);
+        lab.ok(&["ingest-local", "case", "image.raw"]);
+        lab
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn plugin(&self, name: &str, json: impl AsRef<[u8]>) {
+        fs::write(self.path(&format!("fake/{name}.json")), json).unwrap();
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_voltrace-cli"))
+            .args(args)
+            .current_dir(self.dir.path())
+            .env("VOLTRACE_HOME", self.path("home"))
+            .env("VOLTRACE_VOL3", self.path("fake/vol"))
+            .env_remove("VOLTRACE_VOL2")
+            .output()
+            .unwrap()
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        let output = self.run(args);
+        assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    fn fails(&self, args: &[&str]) -> String {
+        let output = self.run(args);
+        assert!(!output.status.success(), "{args:?} should fail");
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    }
+
+    fn case(&self) -> Case {
+        Case::open(&self.path("case")).unwrap()
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        self.case().snapshot().unwrap()
+    }
+}
+
+fn labels(snap: &Snapshot, name: &str) -> Vec<String> {
+    let row = snap.processes.iter().find(|row| row.name.as_deref() == Some(name)).unwrap();
+    row.flags.iter().map(|flag| flag.label.clone()).collect()
+}
+
+fn status_of<'a>(snap: &'a Snapshot, key: &str) -> &'a voltrace_core::Coverage {
+    snap.coverage.iter().find(|item| item.key == key).unwrap()
+}
+
+const FIXTURES: &[(&str, &str)] = &[
+    ("empty", "[]"),
+    ("windows.info", r#"[{"Variable":"Is64Bit","Value":"True"},{"Variable":"Major/Minor","Value":"15.19041"},{"Variable":"SystemTime","Value":"2024-03-01 12:00:00+00:00"}]"#),
+    ("windows.pslist", r#"[
+      {"PID":4,"PPID":0,"ImageFileName":"System","Offset(V)":4096,"Threads":100,"Handles":null,"SessionId":null,"Wow64":false,"CreateTime":"2024-03-01T08:00:00+00:00","ExitTime":null},
+      {"PID":300,"PPID":4,"ImageFileName":"smss.exe","Offset(V)":8192,"Threads":2,"Handles":null,"SessionId":null,"Wow64":false,"CreateTime":"2024-03-01T08:00:01+00:00","ExitTime":null},
+      {"PID":310,"PPID":300,"ImageFileName":"smss.exe","Offset(V)":12288,"Threads":0,"Handles":null,"SessionId":0,"Wow64":false,"CreateTime":"2024-03-01T08:00:02+00:00","ExitTime":"2024-03-01T08:00:03+00:00"},
+      {"PID":900,"PPID":4,"ImageFileName":"explorer.exe","Offset(V)":16384,"Threads":40,"Handles":null,"SessionId":1,"Wow64":false,"CreateTime":"2024-03-01T08:01:00+00:00","ExitTime":null},
+      {"PID":1000,"PPID":900,"ImageFileName":"cmd.exe","Offset(V)":20480,"Threads":0,"Handles":null,"SessionId":1,"Wow64":false,"CreateTime":"2024-03-01T09:00:00+00:00","ExitTime":"2024-03-01T09:05:00+00:00"},
+      {"PID":1000,"PPID":900,"ImageFileName":"evil.exe","Offset(V)":24576,"Threads":3,"Handles":null,"SessionId":1,"Wow64":false,"CreateTime":"2024-03-01T10:00:00+00:00","ExitTime":null}]"#),
+    ("windows.malware.psxview", r#"[
+      {"Offset(Virtual)":28672,"Name":"rootkit.exe","PID":666,"pslist":false,"psscan":true,"thrdscan":true,"csrss":false,"Exit Time":""},
+      {"Offset(Virtual)":32768,"Name":"gone.exe","PID":667,"pslist":false,"psscan":true,"thrdscan":false,"csrss":false,"Exit Time":"2024-03-01 09:00:00+00:00"},
+      {"Offset(Virtual)":4096,"Name":"System","PID":4,"pslist":true,"psscan":true,"thrdscan":true,"csrss":false,"Exit Time":""}]"#),
+    ("windows.psscan", r#"[{"PID":666,"PPID":900,"ImageFileName":"rootkit.exe","Offset(V)":28672,"Threads":1,"Handles":null,"SessionId":1,"Wow64":false,"CreateTime":"2024-03-01T09:30:00+00:00","ExitTime":null}]"#),
+    ("windows.cmdline", r#"[
+      {"PID":900,"Process":"explorer.exe","Args":"C:\\Windows\\Explorer.EXE"},
+      {"PID":1000,"Process":"evil.exe","Args":"\"C:\\Users\\Public\\evil.exe\" C:\\Windows\\System32"}]"#),
+    ("windows.netscan", r#"[
+      {"Offset":1,"Proto":"TCPv4","LocalAddr":"0.0.0.0","LocalPort":445,"ForeignAddr":"0.0.0.0","ForeignPort":0,"State":"LISTENING","PID":4,"Owner":"System","Created":"2024-03-01T08:00:05+00:00"},
+      {"Offset":2,"Proto":"TCPv4","LocalAddr":"10.0.0.5","LocalPort":50000,"ForeignAddr":"203.0.113.9","ForeignPort":443,"State":"ESTABLISHED","PID":1000,"Owner":"evil.exe","Created":"2024-03-01T10:01:00+00:00"}]"#),
+    // Only the name from before Volatility 3 2.27 exists here.
+    ("windows.malfind", r#"[{"PID":1000,"Process":"evil.exe","Start VPN":65536,"End VPN":69631,"Tag":"VadS","Protection":"PAGE_EXECUTE_READWRITE","CommitCharge":1,"PrivateMemory":1,"File output":"Disabled","Notes":"MZ header","Hexdump":"4d 5a 90 00","Disasm":"\"0x10000:\tdec\tebp\""}]"#),
+    ("windows.vadinfo", r#"[
+      {"PID":1000,"Process":"evil.exe","Offset":1,"Start VPN":1048576,"End VPN":1052671,"Tag":"VadS","Protection":"PAGE_READWRITE","CommitCharge":1,"PrivateMemory":1,"Parent":0,"File":null},
+      {"PID":1000,"Process":"evil.exe","Offset":2,"Start VPN":65536,"End VPN":69631,"Tag":"VadS","Protection":"PAGE_EXECUTE_READWRITE","CommitCharge":1,"PrivateMemory":1,"Parent":0,"File":null}]"#),
+    ("windows.malware.ldrmodules", r#"[
+      {"Pid":1000,"Process":"evil.exe","Base":4194304,"InLoad":true,"InInit":false,"InMem":true,"MappedPath":"\\Users\\Public\\evil.exe"},
+      {"Pid":1000,"Process":"evil.exe","Base":8388608,"InLoad":false,"InInit":false,"InMem":false,"MappedPath":"\\Users\\Public\\hook.dll"}]"#),
+    ("windows.svcscan", r#"[{"Offset":1,"Order":1,"PID":null,"Start":"SERVICE_AUTO_START","State":"SERVICE_STOPPED","Type":"SERVICE_WIN32_OWN_PROCESS","Name":"EvilSvc","Display":"Evil","Binary":"N/A","Binary (Registry)":"C:\\Users\\Public\\evil.exe","Dll":null}]"#),
+    ("windows.registry.scheduled_tasks", r#"[{"Task Name":"Updater","Action":"evil.exe","Action Arguments":"-q","Action Type":"Exe","Enabled":true,"Creation Time":"2024-02-01T00:00:00+00:00","Last Run Time":"2024-03-01T10:00:00+00:00","Trigger Type":"Logon"}]"#),
+    ("windows.registry.printkey.Microsoft_Windows_CurrentVersion_Run", r#"[{"Last Write Time":"2024-02-02T00:00:00+00:00","Hive Offset":1,"Type":"REG_SZ","Key":"\\REGISTRY\\MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run","Name":"Evil","Data":"\"C:\\Users\\Public\\evil.exe\"","Volatile":false}]"#),
+    ("windows.registry.userassist", "[]"),
+    ("windows.shimcachemem", "[]"),
+    ("windows.modules", r#"[{"Offset":1,"Base":4096,"Size":4096,"Name":"ntoskrnl.exe","Path":"\\SystemRoot\\system32\\ntoskrnl.exe","File output":"Disabled"}]"#),
+    ("windows.dlllist", r#"[{"PID":1000,"Process":"evil.exe","Base":4194304,"Size":4096,"Name":"evil.exe","Path":"C:\\Users\\Public\\evil.exe","LoadTime":"2024-03-01T10:00:00+00:00","File output":"Disabled"}]"#),
+];
+
+#[test]
+fn rows_flags_and_links_match_the_plugin_output() {
+    let lab = Lab::new();
+    lab.ok(&["pslist", "case"]);
+    lab.ok(&["extended", "case"]);
+    lab.ok(&["persistence", "case"]);
+    lab.ok(&["fill", "case"]);
+    let snap = lab.snapshot();
+
+    assert!(std::path::Path::new(&snap.image.as_ref().unwrap().path).is_absolute());
+    assert!(snap.image.as_ref().unwrap().os_banner.as_ref().unwrap().contains("NT build 19041"));
+    assert_eq!(labels(&snap, "explorer.exe"), Vec::<String>::new());
+    assert_eq!(labels(&snap, "rootkit.exe"), ["HIDDEN"]);
+    assert_eq!(labels(&snap, "evil.exe"), ["INJECTION", "UNUSUAL PATH", "LOADER", "NETWORK"]);
+    assert!(!labels(&snap, "smss.exe").contains(&"MULTIPLE".to_string()));
+    assert!(snap.processes.iter().all(|row| row.name.as_deref() != Some("gone.exe")));
+
+    // The hidden process got its parent and start time from psscan.
+    let hidden = snap.processes.iter().find(|row| row.hidden).unwrap();
+    assert_eq!(hidden.ppid, Some(900));
+    assert!(hidden.create_time.is_some() && hidden.parent_id.is_some());
+
+    // PID 1000 was used twice. Everything belongs to the second process.
+    let evil = snap.processes.iter().find(|row| row.name.as_deref() == Some("evil.exe")).unwrap();
+    let evil_id = evil.observation_id.as_deref().unwrap();
+    let cmd = snap.processes.iter().find(|row| row.name.as_deref() == Some("cmd.exe")).unwrap();
+    assert_eq!(cmd.command_line, None);
+    assert_eq!(evil.exe_path.as_deref(), Some(r"C:\Users\Public\evil.exe"));
+    for link in [&snap.connections[1].link, &snap.findings[0].link, &snap.ldr_modules[0].link] {
+        let link = link.as_ref().unwrap();
+        assert_eq!((link.id.as_str(), link.confidence.as_str()), (evil_id, "direct"));
+    }
+
+    // A listener is not an external peer.
+    let scopes: Vec<_> = snap.connections.iter().filter_map(|row| row.scope.as_deref()).collect();
+    assert_eq!(scopes, ["listening", "public"]);
+
+    let by_kind = |kind: &str| snap.persistence.iter().find(|row| row.kind == kind).unwrap();
+    assert!(by_kind("service").detail.as_ref().unwrap().starts_with("SERVICE_STOPPED"));
+    assert_eq!(by_kind("run").path.as_deref(), Some(r"C:\Users\Public\evil.exe"));
+    assert_eq!(by_kind("task").at_meaning.as_deref(), Some("last run"));
+    assert_eq!(snap.persistence.len(), 3);
+
+    // Dated events come first, newest at the top. Undated ones follow.
+    let times: Vec<_> = snap.timeline.iter().map(|row| row.sort_at.clone()).collect();
+    let dated: Vec<_> = times.iter().flatten().cloned().collect();
+    assert!(dated.windows(2).all(|pair| pair[0] >= pair[1]));
+    assert!(times[dated.len()..].iter().all(Option::is_none));
+    assert!(snap.timeline.iter().any(|row| row.meaning.as_deref() == Some("process exited")));
+    assert!(snap.timeline.iter().any(|row| row.kind == "injection" && row.sort_at.is_none()));
+
+    // Every dataset says what happened to it.
+    assert_eq!(status_of(&snap, "network").status, "found");
+    assert_eq!(status_of(&snap, "userassist").status, "empty");
+    assert_eq!(status_of(&snap, "clipboard").status, "not_run");
+    assert_eq!(status_of(&snap, "injections").plugin.as_deref(), Some("windows.malfind"));
+    assert_eq!(status_of(&snap, "ldrmodules").plugin.as_deref(), Some("windows.malware.ldrmodules"));
+    assert_eq!(status_of(&snap, "network").tool_version.as_deref(), Some("Volatility 3 2.28.0"));
+
+    // Memory ranges sort by address, not by text.
+    let vads = lab.case().list_vads_for_pid(1000).unwrap();
+    assert_eq!(vads[0].start_vpn.as_deref(), Some("0x10000"));
+    assert_eq!(snap.vad_pids, [1000]);
+
+    // Raw rows stay out of the snapshot and load on demand.
+    assert_eq!(evil.raw_json, None);
+    let raw = lab.case().raw_row("processes", evil.row_id.unwrap()).unwrap().unwrap();
+    assert!(raw.contains("\"ImageFileName\":\"evil.exe\""));
+}
+
+#[test]
+fn trace_follows_the_evidence_and_export_verifies() {
+    let lab = Lab::new();
+    lab.ok(&["pslist", "case"]);
+    lab.ok(&["extended", "case"]);
+    lab.ok(&["persistence", "case"]);
+    lab.ok(&["trace", "case"]);
+    let case = lab.case();
+    assert_eq!(case.trace_state().unwrap().state, "current");
+
+    let graph = load_trace_graph(&case).unwrap().unwrap();
+    let snap = lab.snapshot();
+    for edge in &graph.edges {
+        for end in [&edge.from, &edge.to] {
+            assert!(graph.nodes.iter().any(|node| node.id == *end), "{} has no node {end}", edge.kind);
+        }
+    }
+    // The run key and the service start the same program that is running.
+    assert_eq!(graph.edges.iter().filter(|edge| edge.kind == "touched_path").count(), 2);
+    // A thread holds the process, its own evidence and its parents. Not its siblings.
+    let evil = snap.processes.iter().find(|row| row.name.as_deref() == Some("evil.exe")).unwrap();
+    let steps = voltrace_core::expand_thread_from_seed(&graph, evil.observation_id.as_deref().unwrap());
+    let has = |name: &str| {
+        steps.iter().any(|step| {
+            graph.nodes.iter().any(|node| node.id == step.evidence_id && node.label.contains(name))
+        })
+    };
+    for name in ["evil.exe (1000)", "explorer.exe", "System", "Injection", "203.0.113.9", "hook.dll"] {
+        assert!(has(name), "{name} is missing");
+    }
+    for name in ["smss.exe", "rootkit.exe", "cmd.exe", "0.0.0.0"] {
+        assert!(!has(name), "{name} is not about evil.exe");
+    }
+    assert!(steps.iter().any(|step| step.note.as_deref() == Some("Uncertain link")));
+    for row in &snap.processes {
+        let id = row.observation_id.as_deref().unwrap();
+        let record = voltrace_core::resolve_evidence(&case, id).unwrap();
+        assert!(record.source_run.is_some() && record.source_artifact.is_some(), "{:?} has no source", row.name);
+    }
+
+    lab.ok(&["modules", "case"]);
+    let state = case.trace_state().unwrap();
+    assert_eq!((state.state.as_str(), state.newer_runs), ("stale", 1));
+
+    // The app exports without rebuilding Trace, so it has to say that Trace is old.
+    let old = voltrace_core::export_case_bundle(&case, &lab.path("old-export"), true).unwrap();
+    assert!(old.warnings.iter().any(|text| text.contains("Trace is out of date")), "{:?}", old.warnings);
+
+    lab.ok(&["export-report", "case"]);
+    assert_eq!(lab.ok(&["verify", "case"]).trim(), "verified");
+    // No model is listening on this port, so the report uses the built-in text.
+    fs::create_dir_all(lab.path("home")).unwrap();
+    fs::write(lab.path("home/ai.json"), r#"{"endpoint":"http://127.0.0.1:9/v1","model":"m","apiKey":null,"mode":"local"}"#).unwrap();
+    lab.ok(&["narrative", "case"]);
+    assert_eq!(lab.ok(&["verify", "case"]).trim(), "verified");
+    fs::write(lab.path("case/export/extra.txt"), "x").unwrap();
+    lab.fails(&["verify", "case"]);
+
+    // A remote endpoint needs consent even in local mode.
+    fs::write(lab.path("home/ai.json"), r#"{"endpoint":"http://192.0.2.1:11434/v1","model":"m","apiKey":null,"mode":"local"}"#).unwrap();
+    assert!(lab.fails(&["narrative", "case"]).contains("another computer"));
+}
+
+#[test]
+fn a_failed_run_keeps_the_earlier_rows_and_says_so() {
+    let lab = Lab::new();
+    lab.ok(&["pslist", "case"]);
+    lab.ok(&["netscan", "case"]);
+    fs::write(lab.path("fake/windows.netscan.fail"), "").unwrap();
+    let error = lab.fails(&["netscan", "case"]);
+    assert!(error.contains("windows.netscan"), "{error}");
+    assert!(error.contains("invalid choice") || error.contains("validate"), "{error}");
+    let snap = lab.snapshot();
+    let network = status_of(&snap, "network");
+    assert_eq!((network.status.as_str(), network.count, network.earlier_rows), ("failed", 2, true));
+
+    // Cut-off output is an error too, not a shorter table.
+    lab.plugin("windows.cmdline", "[{\"PID\":900,\"Process\":\"explorer.exe\",\"Args\":\"x\"},{\"PID\":");
+    lab.fails(&["cmdline", "case"]);
+    assert_eq!(lab.snapshot().command_lines.len(), 2);
+
+    // A clean run that finds nothing does replace the rows.
+    fs::remove_file(lab.path("fake/windows.netscan.fail")).unwrap();
+    lab.plugin("windows.netscan", "[]");
+    lab.plugin("windows.netstat", "[]");
+    lab.ok(&["netscan", "case"]);
+    assert_eq!(status_of(&lab.snapshot(), "network").status, "empty");
+}
+
+#[test]
+fn output_with_invalid_text_is_kept_and_reported() {
+    let lab = Lab::new();
+    lab.plugin("windows.modules", b"[{\"Name\":\"bad\xff.sys\",\"Base\":1},{\"Name\":\"ok.sys\",\"Base\":2}]");
+    lab.ok(&["modules", "case"]);
+    let snap = lab.snapshot();
+    assert_eq!(snap.modules.len(), 2);
+    assert!(snap.jobs.last().unwrap().log.as_ref().unwrap().contains("not valid text"));
+}
+
+#[test]
+fn a_different_image_needs_confirmation_and_clears_old_rows() {
+    let lab = Lab::new();
+    lab.ok(&["pslist", "case"]);
+    lab.ok(&["trace", "case"]);
+    fs::copy(lab.path("image.raw"), lab.path("moved.raw")).unwrap();
+    fs::write(lab.path("other.raw"), vec![9u8; 4096]).unwrap();
+
+    // The same bytes at a new path keep everything.
+    lab.ok(&["ingest-local", "case", "moved.raw"]);
+    assert!(!lab.snapshot().processes.is_empty());
+    assert!(lab.snapshot().image.unwrap().os_banner.is_some());
+
+    assert!(lab.fails(&["ingest-local", "case", "other.raw"]).contains("--replace"));
+    assert!(!lab.snapshot().processes.is_empty());
+
+    lab.ok(&["ingest-local", "case", "other.raw", "--replace"]);
+    let snap = lab.snapshot();
+    assert!(snap.processes.is_empty() && snap.timeline.is_empty());
+    assert!(snap.coverage.iter().all(|item| item.status == "not_run"));
+    assert_eq!(lab.case().trace_state().unwrap().state, "missing");
+    assert!(!lab.case().list_source_artifacts().unwrap().is_empty());
+
+    // The image must still be the one that was hashed.
+    fs::write(lab.path("other.raw"), "short").unwrap();
+    assert!(lab.fails(&["pslist", "case"]).contains("changed after it was hashed"));
+}
+
+#[test]
+fn jobs_are_exclusive_and_a_crash_does_not_block_the_case() {
+    let lab = Lab::new();
+    let case = lab.case();
+    // A job that never finished and whose process is gone.
+    case.start_job("network", "vol").unwrap();
+    assert!(!case.busy().unwrap());
+    assert_eq!(status_of(&lab.snapshot(), "network").status, "interrupted");
+
+    let lock = case.lock_for_jobs().unwrap().unwrap();
+    assert!(case.busy().unwrap());
+    assert!(lab.fails(&["netscan", "case"]).contains("already running"));
+    drop(lock);
+    lab.ok(&["pslist", "case"]);
+}
+
+#[test]
+fn reprocess_reads_stored_output_without_volatility() {
+    let lab = Lab::new();
+    lab.ok(&["pslist", "case"]);
+    lab.ok(&["extended", "case"]);
+    lab.ok(&["persistence", "case"]);
+    let before = lab.snapshot();
+    fs::remove_file(lab.path("fake/vol")).unwrap();
+    lab.ok(&["reprocess", "case"]);
+    let after = lab.snapshot();
+    let ids = |snap: &Snapshot| {
+        let mut ids: Vec<_> = snap.processes.iter().filter_map(|row| row.observation_id.clone()).collect();
+        ids.extend(snap.persistence.iter().filter_map(|row| row.observation_id.clone()));
+        ids.sort();
+        ids
+    };
+    assert_eq!(ids(&before), ids(&after));
+    assert_eq!(before.connections.len(), after.connections.len());
+    assert_eq!(before.vad_pids, after.vad_pids);
+    assert_eq!(status_of(&after, "injections").plugin.as_deref(), Some("windows.malfind"));
+    assert!(after.coverage.iter().all(|item| !item.outdated));
+
+    // Changed evidence files are refused.
+    let artifact = lab.case().list_source_artifacts().unwrap().into_iter()
+        .find(|artifact| artifact.relative_path.ends_with("pslist.stdout.json")).unwrap();
+    fs::write(lab.path("case").join(artifact.relative_path), "[]").unwrap();
+    assert!(lab.fails(&["reprocess", "case"]).contains("no longer matches"));
+    assert_eq!(lab.snapshot().processes.len(), before.processes.len());
+}
+
+#[test]
+fn a_new_process_list_keeps_hidden_processes_until_the_next_scan() {
+    let lab = Lab::new();
+    lab.ok(&["pslist", "case"]);
+    fs::write(lab.path("fake/windows.malware.psxview.fail"), "").unwrap();
+    lab.run(&["pslist", "case"]);
+    let snap = lab.snapshot();
+    assert_eq!(labels(&snap, "rootkit.exe"), ["HIDDEN"]);
+    let hidden = status_of(&snap, "psxview");
+    assert_eq!((hidden.status.as_str(), hidden.earlier_rows), ("failed", true));
+
+    // A clean scan that finds nothing does clear them.
+    fs::remove_file(lab.path("fake/windows.malware.psxview.fail")).unwrap();
+    lab.plugin("windows.malware.psxview", "[]");
+    lab.ok(&["pslist", "case"]);
+    assert!(lab.snapshot().processes.iter().all(|row| !row.hidden));
+}

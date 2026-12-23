@@ -142,6 +142,13 @@ pub fn export_case_bundle(
     if brief.is_none() {
         warnings.push("No case_brief.json; export continues without brief.".into());
     }
+    let trace = case.trace_state()?;
+    if trace.state == "stale" {
+        warnings.push(format!(
+            "Trace is out of date, so the graph and report may miss newer evidence. {}",
+            trace.reason.unwrap_or_default()
+        ));
+    }
     if !warnings.is_empty() && !allow_warnings && graph.is_none() {
         return Err(CaseError::coded(
             "export_incomplete",
@@ -424,6 +431,11 @@ fn export_csvs_into(case: &Case, dest: &Path) -> Result<(), CaseError> {
     case.export_case_csvs_only(dest)
 }
 
+/// Files that Finder and Explorer create when someone opens the folder.
+fn folder_metadata(path: &str) -> bool {
+    matches!(path.rsplit('/').next(), Some(".DS_Store" | "Thumbs.db" | "desktop.ini"))
+}
+
 pub fn verify_export_bundle(export_dir: &Path) -> Result<VerifyResult, CaseError> {
     let manifest_path = export_dir.join("manifest.json");
     let sha_path = export_dir.join("manifest.sha256");
@@ -467,13 +479,14 @@ pub fn verify_export_bundle(export_dir: &Path) -> Result<VerifyResult, CaseError
             && f.path != "manifest.json"
             && f.path != "manifest.sha256"
             && f.path != "export_receipt.json"
+            && !folder_metadata(&f.path)
         {
             unexpected.push(f.path);
         }
     }
 
     Ok(VerifyResult {
-        ok: manifest_ok && missing.is_empty() && changed.is_empty(),
+        ok: manifest_ok && missing.is_empty() && changed.is_empty() && unexpected.is_empty(),
         missing,
         changed,
         unexpected,

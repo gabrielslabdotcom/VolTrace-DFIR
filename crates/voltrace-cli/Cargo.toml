@@ -12,3 +12,6 @@ path = "src/main.rs"
 [dependencies]
 voltrace-bridge = { path = "../voltrace-bridge" }
 voltrace-core = { path = "../voltrace-core" }
+
+[dev-dependencies]
+tempfile = "3"

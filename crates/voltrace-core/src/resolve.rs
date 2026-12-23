@@ -105,23 +105,26 @@ pub fn resolve_evidence(case: &Case, evidence_id: &str) -> Result<EvidenceRecord
         _ => None,
     };
 
+    // The observation id is the row key. A PID can belong to several processes.
     let row_key = node
         .as_ref()
-        .and_then(|n| n.pid.map(|p| format!("pid:{p}")))
-        .or_else(|| observation.as_ref().and_then(|o| o.pid.map(|p| format!("pid:{p}"))));
+        .map(|n| n.id.clone())
+        .or_else(|| observation.as_ref().map(|o| o.id.clone()));
 
     let mut source_run = None;
     let mut source_artifact = None;
     if let Some(obs) = &observation {
-        if let Some(run_id) = obs.first_run_id {
-            source_run = case
-                .list_analysis_runs()?
-                .into_iter()
-                .find(|r| r.id == run_id);
-            source_artifact = case
-                .list_source_artifacts()?
-                .into_iter()
-                .find(|a| a.run_id == run_id && a.role == "stdout");
+        let source = case.observation_source(&obs.id)?;
+        let run_id = source.map(|(run_id, _)| run_id).or(obs.first_run_id);
+        if let Some(run_id) = run_id {
+            source_run = case.list_analysis_runs()?.into_iter().find(|run| run.id == run_id);
+            let artifact_id = source.and_then(|(_, artifact)| artifact);
+            source_artifact = case.list_source_artifacts()?.into_iter().find(|artifact| {
+                match artifact_id {
+                    Some(id) => artifact.id == id,
+                    None => artifact.run_id == run_id && artifact.role == "stdout",
+                }
+            });
         }
     }
 
@@ -147,11 +150,7 @@ pub fn resolve_evidence(case: &Case, evidence_id: &str) -> Result<EvidenceRecord
         _ => Vec::new(),
     };
 
-    let active_hash = case.meta("graph_hash")?;
-    let stale = match (&graph, &active_hash) {
-        (Some(g), Some(h)) => g.graph_hash != *h,
-        _ => false,
-    };
+    let stale = case.trace_state()?.state == "stale";
 
     Ok(EvidenceRecord {
         evidence_id: evidence_id.into(),
