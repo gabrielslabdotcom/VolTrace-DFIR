@@ -427,3 +427,150 @@ fn a_case_made_over_ssh_opens_but_does_not_run() {
     assert_eq!(lab.snapshot().modules.len(), 1);
     lab.ok(&["modules", "case"]);
 }
+
+const TAMPERING: &[(&str, &str)] = &[
+    // The two "spoofed" columns are swapped in Volatility 2.28 and only compare
+    // lengths, so they must not decide anything.
+    ("windows.malware.pebmasquerade", r#"[
+      {"PID":900,"EPROCESS_ImageFileName":"explorer.exe","EPROCESS_SeAudit_ImageFileName":"\\Device\\HarddiskVolume3\\Windows\\explorer.exe","PEB_ImageFilePath":"C:\\WINDOWS\\Explorer.EXE","PEB_ImageFilePath_Spoofed":true,"PEB_CommandLine_Spoofed":true},
+      {"PID":1000,"EPROCESS_ImageFileName":"evil.exe","EPROCESS_SeAudit_ImageFileName":"\\Device\\HarddiskVolume3\\Users\\Public\\evil.exe","PEB_ImageFilePath":"C:\\Windows\\System32\\svchost.exe","PEB_ImageFilePath_Spoofed":false,"PEB_CommandLine_Spoofed":false},
+      {"PID":4,"EPROCESS_ImageFileName":"System","EPROCESS_SeAudit_ImageFileName":null,"PEB_ImageFilePath":null,"PEB_ImageFilePath_Spoofed":false,"PEB_CommandLine_Spoofed":false}]"#),
+    ("windows.malware.processghosting", r#"[{"PID":1000,"Process":"evil.exe","Base":4194304,"FILE_OBJECT":123,"DeletePending":1,"DeleteOnClose":null,"Path":"\\Users\\Public\\evil.exe"}]"#),
+    // Only the older name exists here.
+    ("windows.hollowprocesses", r#"[
+      {"PID":1000,"Process":"evil.exe","Notes":"The ImageBaseAddress reported from the PEB (0x400000) does not match the process SectionBaseAddress (0x10000)"},
+      {"PID":900,"Process":"explorer.exe","Notes":"Unexpected protection (PAGE_READONLY) for DLL in the PEB's load order list (0x5000) with path C:\\Program Files\\Tool\\hook.dll"}]"#),
+    ("windows.malware.suspicious_threads", r#"[
+      {"Process":"evil.exe","PID":1000,"TID":1004,"Context":"Start","Address":65536,"VAD Path":"<Non-File Backed Region>","Note":"This thread started execution in the VAD starting at base address (0x10000), which is not backed by a file"},
+      {"Process":"evil.exe","PID":1000,"TID":1008,"Context":"Start","Address":131072,"VAD Path":"\\Users\\Public\\b.exe","Note":"VAD at base address ({vad_base:#x}) hosting this thread maps an application executable that is not the process executable"}]"#),
+    ("windows.etwpatch", r#"[{"PID":1000,"Process":"evil.exe","DLL":"ntdll.dll","Function":"EtwEventWrite","Offset":140703128616960,"Opcode":"c3 (RET)"}]"#),
+    ("windows.malware.svcdiff", r#"[{"Offset":4096,"Order":7,"PID":900,"Start":"SERVICE_AUTO_START","State":"SERVICE_RUNNING","Type":"SERVICE_KERNEL_DRIVER","Name":"GhostSvc","Display":"Ghost","Binary":"\\Driver\\Ghost","Binary (Registry)":null,"Dll":null}]"#),
+    ("windows.malware.drivermodule", r#"[
+      {"Offset":246329744621072,"Known Exception":true,"Driver Name":"RAW","Service Key":null,"Alternative Name":"\\FileSystem\\RAW"},
+      {"Offset":246329744621999,"Known Exception":false,"Driver Name":"rk","Service Key":"rk","Alternative Name":"\\Driver\\rk"}]"#),
+    ("windows.registry.amcache", r#"[
+      {"EntryType":"Program","Path":"C:\\Program Files\\Tool","Company":"Tool Inc","LastModifyTime":"2024-02-01T00:00:00+00:00","LastModifyTime2":null,"InstallTime":null,"CompileTime":null,"SHA1":null,"Service":null,"ProductName":"Tool","ProductVersion":"1.2","__children":[
+        {"EntryType":"File","Path":"c:\\users\\public\\evil.exe","Company":null,"LastModifyTime":"2024-03-01T10:00:02+00:00","LastModifyTime2":null,"InstallTime":null,"CompileTime":null,"SHA1":"a60edae518e2b5c3fe7ad2da51a25cbd2ec8f1f","Service":null,"ProductName":null,"ProductVersion":null}]}]"#),
+    ("windows.getsids", r#"[
+      {"PID":4,"Process":"System","SID":"S-1-5-18","Name":"Local System"},
+      {"PID":4,"Process":"System","SID":"S-1-16-16384","Name":"System Mandatory Level"},
+      {"PID":300,"Process":"smss.exe","SID":"Token unreadable","Name":""},
+      {"PID":1000,"Process":"evil.exe","SID":"S-1-5-21-1-2-3-1001","Name":"alice"},
+      {"PID":1000,"Process":"evil.exe","SID":"S-1-5-32-544","Name":"Administrators"},
+      {"PID":1000,"Process":"evil.exe","SID":"S-1-16-12288","Name":"High Mandatory Level"}]"#),
+];
+
+fn lab_with_tampering() -> Lab {
+    let lab = Lab::new();
+    for (plugin, json) in TAMPERING {
+        lab.plugin(plugin, json);
+    }
+    lab.ok(&["pslist", "case"]);
+    lab.ok(&["persistence", "case"]);
+    for job in ["tampering", "threads", "logging", "hidden", "amcache", "owners"] {
+        lab.ok(&[job, "case"]);
+    }
+    lab
+}
+
+#[test]
+fn tampering_is_flagged_on_the_right_process() {
+    let lab = lab_with_tampering();
+    let snap = lab.snapshot();
+    let evil = snap.processes.iter().find(|row| row.name.as_deref() == Some("evil.exe")).unwrap();
+    let found = labels(&snap, "evil.exe");
+    for label in ["DISGUISED", "DELETED FILE", "REPLACED", "THREAD", "LOGGING"] {
+        assert!(found.contains(&label.to_string()), "{label} is missing from {found:?}");
+    }
+    // A hidden service must not mark the process that hosts it.
+    assert_eq!(labels(&snap, "explorer.exe"), ["REPLACED"]);
+    let of = |kind: &str| snap.detections.iter().filter(|row| row.kind == kind).collect::<Vec<_>>();
+    assert_eq!(of("masquerade").len(), 1);
+    assert_eq!(of("hollowing")[1].flags[0].severity, "medium");
+    assert_eq!(of("hollowing")[1].path.as_deref(), Some(r"C:\Program Files\Tool\hook.dll"));
+    assert_eq!(of("threads")[0].path, None);
+    assert!(!of("threads")[1].detail.as_ref().unwrap().contains("vad_base"));
+    assert_eq!(of("svcdiff")[0].link, None);
+    let drivers: Vec<_> = of("drivermodule").iter().map(|row| row.flags.len()).collect();
+    assert_eq!(drivers, [0, 1], "a driver known to be normal is shown without a flag");
+    assert_eq!(status_of(&snap, "hollowing").plugin.as_deref(), Some("windows.hollowprocesses"));
+    assert!(snap.jobs.iter().any(|job| job.log.as_ref().unwrap().contains("2 of 3 processes had both paths")));
+
+    let owner = evil.owner.as_ref().unwrap();
+    assert_eq!((owner.name.as_deref(), owner.integrity.as_deref()), (Some("alice"), Some("High")));
+    assert!(snap.processes.iter().filter(|row| row.pid == Some(300)).all(|row| row.owner.is_none()));
+
+    // Amcache joins the running program and its Run key by path.
+    let sha1 = Some("0a60edae518e2b5c3fe7ad2da51a25cbd2ec8f1f");
+    assert_eq!(evil.amcache_sha1.as_deref(), sha1);
+    let file = snap.persistence.iter().find(|row| row.sha1.is_some()).unwrap();
+    assert_eq!((file.name.as_deref(), file.sha1.as_deref()), (Some("evil.exe"), sha1));
+    let run = snap.persistence.iter().find(|row| row.kind == "run").unwrap();
+    assert_eq!((run.sha1.as_deref(), run.amcache_sha1.as_deref()), (None, sha1));
+
+    lab.ok(&["trace", "case"]);
+    let case = lab.case();
+    let graph = load_trace_graph(&case).unwrap().unwrap();
+    assert_eq!(graph.edges.iter().filter(|edge| edge.kind == "tampered").count(), 7);
+    assert!(graph.nodes.iter().any(|node| node.label.starts_with("Hidden driver rk")));
+    assert!(!graph.nodes.iter().any(|node| node.label.contains("RAW")));
+    for row in &snap.detections {
+        let record = voltrace_core::resolve_evidence(&case, row.observation_id.as_deref().unwrap()).unwrap();
+        assert!(record.source_artifact.is_some(), "{} has no source", row.kind);
+        assert!(case.raw_row("detections", row.row_id.unwrap()).unwrap().is_some());
+    }
+    lab.ok(&["export-report", "case"]);
+    assert_eq!(lab.ok(&["verify", "case"]).trim(), "verified");
+
+    // Stored output gives the same rows without Volatility.
+    fs::remove_file(lab.path(VOL)).unwrap();
+    lab.ok(&["reprocess", "case"]);
+    let again = lab.snapshot();
+    let ids = |snap: &Snapshot| snap.detections.iter().map(|row| row.observation_id.clone()).collect::<Vec<_>>();
+    assert_eq!(ids(&again), ids(&snap));
+    assert_eq!(labels(&again, "evil.exe"), found);
+}
+
+#[test]
+fn detections_that_could_not_run_do_not_look_clean() {
+    let lab = Lab::new();
+    lab.ok(&["pslist", "case"]);
+    // An older Volatility 3 without these plugins.
+    assert!(lab.fails(&["logging", "case"]).contains("does not have windows.etwpatch"));
+    assert_eq!(status_of(&lab.snapshot(), "etwpatch").status, "failed");
+
+    lab.plugin("windows.malware.svcdiff", "[]");
+    lab.plugin("windows.malware.drivermodule", "[]");
+    fs::write(
+        lab.path("fake/windows.malware.svcdiff.stderr"),
+        "WARNING  volatility3.plugins.windows.svcdiff: This plugin only supports Windows 10 version 15063+ 64bit Windows memory samples",
+    )
+    .unwrap();
+    lab.fails(&["hidden", "case"]);
+    let snap = lab.snapshot();
+    assert_eq!(status_of(&snap, "svcdiff").status, "unsupported");
+    assert_eq!(status_of(&snap, "drivermodule").status, "empty");
+
+    // Without both paths there is nothing to compare.
+    lab.plugin("windows.malware.pebmasquerade", r#"[{"PID":4,"EPROCESS_ImageFileName":"System","EPROCESS_SeAudit_ImageFileName":null,"PEB_ImageFilePath":null,"PEB_ImageFilePath_Spoofed":false,"PEB_CommandLine_Spoofed":false}]"#);
+    lab.fails(&["tampering", "case"]);
+    assert_eq!(status_of(&lab.snapshot(), "masquerade").status, "unsupported");
+}
+
+#[test]
+fn a_version_4_case_is_backed_up_and_upgraded() {
+    let lab = Lab::new();
+    lab.ok(&["pslist", "case"]);
+    lab.ok(&["persistence", "case"]);
+    let before = lab.snapshot();
+    let db = rusqlite::Connection::open(lab.path("case/case.db")).unwrap();
+    db.execute_batch("DROP TABLE detections; DROP TABLE process_owners; ALTER TABLE persistence DROP COLUMN sha1; PRAGMA user_version = 4;").unwrap();
+    drop(db);
+    let after = lab.snapshot();
+    let ids = |snap: &Snapshot| snap.persistence.iter().map(|row| row.observation_id.clone()).collect::<Vec<_>>();
+    assert_eq!(ids(&before), ids(&after));
+    assert_eq!(before.processes.len(), after.processes.len());
+    assert_eq!(status_of(&after, "hollowing").status, "not_run");
+    let backup = fs::read_dir(lab.path("case")).unwrap().flatten().any(|file| file.file_name().to_string_lossy().starts_with("case.db.bak-v4-"));
+    assert!(backup);
+}

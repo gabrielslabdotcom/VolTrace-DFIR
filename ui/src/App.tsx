@@ -198,7 +198,7 @@ function CaseWindow({ dir, onClose, setup, loadSetup, dialog, setDialog, appeara
         <button type="button" className="activity-button" data-busy={busy || working != null} onClick={() => setDialog({ kind: "activity" })}>
           <i aria-hidden="true" />
           <span role="status">{working ?? (busy ? (status?.running ? `${jobLabel(status.running.kind)} running` : "Working") : "Idle")}</span>
-          {busy && status?.running?.log && <small>{status.running.log.trim().split(/\r?\n/).at(-1)}</small>}
+          {busy && status?.running?.log && <small>{status.running.log.trim().split(/[\r\n]+/).at(-1)}</small>}
         </button>
         <span className="spacer" />
         <button type="button" disabled={busy || working != null || !snap?.processes.length} onClick={exportCase}>Export case</button>
@@ -292,12 +292,12 @@ function CaseWindow({ dir, onClose, setup, loadSetup, dialog, setDialog, appeara
     if (item.id === "report") return narrative?.stale ? <em data-status="outdated">Out of date</em> : null;
     if (!item.datasets.length) return null;
     const state = combinedStatus(coverageFor(snap, item.datasets));
-    const text = { running: "Running", failed: "Failed", interrupted: "Interrupted", stopped: "Stopped", unsupported: "Unsupported", not_run: "Not run", empty: "None", outdated: "", found: "" }[state];
-    const flagged = item.id === "loader" ? (index.entries.get("loader") ?? []).filter(({ row }) => suspicious((row as LdrModuleRow).flags)).length : null;
+    const text = { running: "Running", failed: "Failed", interrupted: "Interrupted", stopped: "Stopped", unsupported: "Unsupported", partly: "Partial", not_run: "Not run", empty: "None", outdated: "", found: "" }[state];
+    const flagged = item.id === "loader" || item.id === "tampering" ? (index.entries.get(item.id) ?? []).filter(({ row }) => suspicious((row as LdrModuleRow).flags)).length : null;
     const total = index.entries.get(item.id)?.length ?? 0;
     return (
       <>
-        {text && <em data-status={state}>{text}</em>}
+        {text && <em data-status={state} title={state === "partly" ? "Some of these checks have not run, or do not support this image" : undefined}>{text}</em>}
         {state === "outdated" && <em data-status="outdated" title="Read by an older version">Older</em>}
         {total > 0 && <b title={flagged == null ? undefined : `${flagged} flagged of ${total}`}>{(flagged ?? total).toLocaleString("en-US")}</b>}
       </>

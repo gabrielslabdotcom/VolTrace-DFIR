@@ -195,7 +195,7 @@ summary::-webkit-details-marker { display: none; }
 .facts > div:hover .copy, .copy:focus-visible, .copy[data-state="done"], .copy[data-state="failed"] { opacity: 1; }
 .copy[data-state="done"] { color: var(--ok); } .copy[data-state="failed"] { color: var(--high); }
 .reasons { list-style: none; display: grid; gap: 8px; width: 100%; }
-.reasons li { border-left: 3px solid var(--strong-line); padding-left: 9px; }
+.reasons li { border-left: 3px solid var(--strong-line); padding-left: 9px; min-width: 0; overflow-wrap: anywhere; }
 .reasons li[data-severity="high"] { border-color: var(--high); } .reasons li[data-severity="medium"] { border-color: var(--medium); }
 .severity { color: var(--soft); font-size: 12px; }
 .row-link { display: flex; justify-content: space-between; align-items: center; gap: 8px; text-align: left; background: var(--raised); }
@@ -285,7 +285,7 @@ fieldset + fieldset { border-top: 1px solid var(--line); padding-top: 14px; }
 .job { display: grid; grid-template-columns: 14px minmax(0, 1fr) auto; gap: 10px; align-items: center; width: 100%; padding: 2px 0; }
 .job small { display: block; }
 .job[data-off="true"] { opacity: .6; }
-.result { color: var(--soft); font-size: 12px; } .result:is([data-status="failed"], [data-status="interrupted"]) { color: var(--high); font-weight: 600; } .result[data-status="outdated"] { color: var(--medium); }
+.result { color: var(--soft); font-size: 12px; } .result:is([data-status="failed"], [data-status="interrupted"]) { color: var(--high); font-weight: 600; } .result:is([data-status="outdated"], [data-status="partly"]) { color: var(--medium); }
 .activity { border-top: 1px solid var(--line); padding: 2px 0; }
 .activity summary { display: grid; grid-template-columns: 8px minmax(0, 1fr) 90px 96px 84px; gap: 10px; align-items: center; padding: 5px 0; cursor: pointer; list-style: none; }
 .activity summary i { margin: 0; } .activity summary span { color: var(--soft); }
@@ -304,4 +304,4 @@ fieldset + fieldset { border-top: 1px solid var(--line); padding-top: 14px; }
 [data-status="stopped"] > i, [data-status="stopped"] > td > i { background: var(--medium); border-radius: 0; }
 [data-status="unsupported"] > i, [data-status="unsupported"] > td > i { background: none; border: 1.5px solid var(--medium); border-radius: 0; }
 nav em { white-space: nowrap; }
-nav em:is([data-status="stopped"], [data-status="unsupported"]) { color: var(--medium); }
+nav em:is([data-status="stopped"], [data-status="unsupported"], [data-status="partly"]) { color: var(--medium); }

@@ -6,16 +6,16 @@ VolTrace DFIR is a Windows memory triage app. It keeps a case, hashes a raw memo
 
 See [CHANGELOG.md](CHANGELOG.md) for release history.
 
-## What's new in 0.4.1
+## What's new in 0.5.0
 
-- **Stop** ends a running plugin from **Activity** and keeps the results already stored
-- **Unsupported** shows when a plugin cannot read the image's version of Windows, instead of **None found**
-- Checked against a real Windows 11 image, which found and fixed missing tasks and DLLs, repeated services and false Loader flags
-- Images on another computer over SSH are no longer supported. Older cases that use one still open
+- **Tampering**, a new view for replaced, deleted and disguised programs, suspicious threads, changed event logging, and hidden services and drivers
+- **Amcache** in Program history, with the SHA-1 of each program. The hash also shows on processes and autostart entries at the same path
+- **Runs as** shows the account of each process
+- **Partial** in the sidebar when only some of a view's checks have run
 
-Version 0.4.0 brought the new interface and corrected parsers and rules. See the [changelog](CHANGELOG.md) for what earlier versions got wrong.
+See the [changelog](CHANGELOG.md) for earlier versions and what they got wrong.
 
-Opening an older case migrates it to schema v4 and backs up `case.db` first. Version 0.3.0 cannot open a migrated case. See [docs/case-schema-v4.md](docs/case-schema-v4.md).
+Opening an older case migrates it to schema v5 and backs up `case.db` first. Earlier versions cannot open a migrated case. See [docs/case-schema-v5.md](docs/case-schema-v5.md).
 
 ## Prerequisites
 
@@ -28,7 +28,7 @@ These are the minimum to run process triage on a local raw dump.
 | What | You need |
 |------|----------|
 | Host | Windows 10 or 11 (x64), or macOS. On Windows, Microsoft Edge WebView2. Current Windows 10 and 11 already include it. |
-| VolTrace DFIR | The installer you were given. On Windows that is `VolTrace DFIR_0.4.1_x64-setup.exe`. On Mac it is `VolTrace DFIR.app`, or the DMG that contains it. |
+| VolTrace DFIR | The installer you were given. On Windows that is `VolTrace DFIR_0.5.0_x64-setup.exe`. On Mac it is `VolTrace DFIR.app`, or the DMG that contains it. |
 | Volatility 3 | A separate install. VolTrace DFIR does not include Volatility, Python, Rust, or Node. On Windows select `vol.exe`. On Mac select the `vol` executable. Select the Volatility 3 executable. The Volatility 2 `volatility.exe` has its own setting. |
 | Memory image | A Windows raw physical memory dump on the same computer as the app. The dump is hashed in place and stays where it is. VolTrace DFIR does not convert E01, AFF4, or hibernation files. |
 | Machine folder | A writable folder for the saved Volatility path and the symbol cache: `C:\ProgramData\VolTrace` on Windows, or `/Library/Application Support/VolTrace` on Mac. Creating the Mac folder can require an administrator the first time. |
@@ -48,7 +48,7 @@ These are needed only for specific plugins or features.
 
 Install Volatility 3 from the [Volatility 3 project](https://github.com/volatilityfoundation/volatility3) using that project's instructions for your operating system. That is typically Python 3 plus a `vol` or `vol.exe` entry point.
 
-After it is installed, confirm that executable runs and includes the Windows plugins. VolTrace DFIR calls `windows.pslist`, `windows.info`, and the other `windows.*` plugins named under Triage workflow, including `windows.netscan`, `windows.netstat`, `windows.malware.psxview`, `windows.malware.malfind`, `windows.malware.ldrmodules`, `windows.vadinfo` (per process), `windows.cmdline`, `windows.modules`, `windows.dlllist`, `windows.svcscan`, `windows.registry.scheduled_tasks`, `windows.registry.printkey`, `windows.registry.userassist`, and `windows.shimcachemem`. On a Volatility version without the `windows.malware.*` names, it uses the older `windows.psxview`, `windows.malfind`, and `windows.ldrmodules`.
+After it is installed, confirm that executable runs and includes the Windows plugins. VolTrace DFIR calls `windows.pslist`, `windows.info`, and the other `windows.*` plugins named under Triage workflow, including `windows.netscan`, `windows.netstat`, `windows.malware.psxview`, `windows.malware.malfind`, `windows.malware.ldrmodules`, `windows.vadinfo` (per process), `windows.cmdline`, `windows.modules`, `windows.dlllist`, `windows.svcscan`, `windows.registry.scheduled_tasks`, `windows.registry.printkey`, `windows.registry.userassist`, `windows.shimcachemem`, `windows.registry.amcache`, `windows.getsids`, `windows.etwpatch`, and, under `windows.malware`, `pebmasquerade`, `processghosting`, `hollowprocesses`, `suspicious_threads`, `svcdiff`, and `drivermodule`. On a Volatility version without the `windows.malware.*` names, it uses the older names, such as `windows.malfind`. `pebmasquerade` has no older name.
 
 In the app, choose the executable once for this machine, in Settings. The path is saved in `volatility.txt` under the machine folder above.
 
@@ -101,6 +101,7 @@ An empty table does not always mean a clean result, so each entry says which it 
 | None | The plugin ran and found nothing |
 | Not run | Nothing has looked for this yet |
 | Failed | The last run failed. Any rows shown are from an earlier run |
+| Partial | Some of the checks for this view have not run, or do not support this image |
 | Unsupported | The plugin cannot read this version of Windows, so nothing was checked |
 | Stopped | You stopped the last run. Any rows shown are from an earlier run |
 | Interrupted | The app closed during the last run. Any rows shown are from an earlier run |
@@ -121,6 +122,12 @@ Flags are leads to check, not verdicts. Each one shows its reason and a severity
 | Multiple | Medium | More than one running copy of `smss.exe`, `wininit.exe`, `lsass.exe`, `services.exe`, or `lsm.exe`. Exited copies do not count |
 | Unusual path | Medium or low | The program ran from a temporary, recycle bin, `Users\Public`, or `PerfLogs` folder, or a script host was given a file there. Low when it ran from AppData, as many normal apps do |
 | Loader | Medium or low | A mapped file is missing from the loader's module lists. The main program's normal absence from the init list is ignored. Low for files in Windows system folders and DLLs whose file name could not be read. Not used when none of a process's modules are listed, because its lists could not be read |
+| Replaced | High or medium | The main program in memory is not the one Windows started, or is not mapped the normal way. Medium for a DLL |
+| Deleted file | High or medium | The file behind a running program was set to be deleted. Medium for other loaded files, and when Windows has no file for the program |
+| Disguised | High or low | The process gives a different program name than Windows recorded. Low when only the folder differs |
+| Thread | Medium | A thread started in memory with no file behind it, in a second program, or in memory not mapped the normal way |
+| Logging | High or medium | An event logging function returns at once. Medium when it jumps elsewhere, as security tools do |
+| Hidden service, Hidden driver | Medium | In memory but missing from the lists Windows keeps. These appear in **Tampering**, not on a process |
 | Network | Info | The process has connections to public or private addresses |
 | WOW64, Exited | Info | A 32-bit process on 64-bit Windows, or a process that has ended |
 
@@ -142,6 +149,12 @@ Windows reuses PIDs, so a PID alone does not identify a process. VolTrace also c
 | Console text | Vol 3 or Vol 2 | `windows.cmdscan` and `windows.consoles`, or Volatility 2 `consoles` when a profile is saved |
 | DLLs | Vol 3 | `windows.dlllist` |
 | Kernel modules | Vol 3 | `windows.modules` |
+| Process owners | Vol 3 | `getsids`: the account and integrity level of each process |
+| Amcache | Vol 3 | `registry.amcache`: programs, files and drivers, with SHA-1 |
+| Hidden services and drivers | Vol 3 | `svcdiff` (64-bit Windows 10 build 15063 or later) and `drivermodule` |
+| Process tampering | Vol 3 | `pebmasquerade`, `processghosting`, and `hollowprocesses`. Slow |
+| Suspicious threads | Vol 3 | `suspicious_threads`. Slow |
+| Tampered logging | Vol 3 | `etwpatch`. Slow |
 | Connections (Windows XP) | Vol 2 | `connscan`. Replaces the stored connections |
 | Files | Vol 2 | `filescan` names and offsets. It does not dump files |
 | Timeliner | Vol 2 | Extra timeline events |
@@ -149,9 +162,11 @@ Windows reuses PIDs, so a PID alone does not identify a process. VolTrace also c
 | Clipboard, Windows | Vol 2 | Copied text, and window titles |
 | SAM hashes, LSA secrets, Cached domain hashes | Vol 2 | `hashdump`, `lsadump`, and `cachedump` |
 
+Slow choices take several minutes each, so they are not selected for you.
+
 To load memory ranges for one process, select it and open **Memory ranges** in the details pane.
 
-A Shimcache time is when the file was last modified, not when it ran. The timeline says what each time means. All times are UTC.
+A Shimcache time is when the file was last modified, not when it ran. An Amcache entry shows that a file was present, not that it ran. Its hash may be of another version of the file at that path. The timeline says what each time means. All times are UTC.
 
 ### Keyboard
 
@@ -185,7 +200,7 @@ Reports are written under `ai/report_*.md` in the case and copied into the expor
 
 ### CSV projections
 
-`processes.csv`, `connections.csv`, `findings.csv`, `timeline.csv`, `persistence.csv`, `clipboard.csv`, `accounts.csv`, `files.csv`, `windows.csv`, `ldr_modules.csv`
+`processes.csv`, `connections.csv`, `findings.csv`, `timeline.csv`, `persistence.csv`, `clipboard.csv`, `accounts.csv`, `files.csv`, `windows.csv`, `ldr_modules.csv`, `detections.csv`, `process_owners.csv`
 
 ### Trace and investigation artifacts
 
@@ -297,6 +312,12 @@ cargo run -p voltrace-cli -- <command> …
 | `wndscan` | `<case-dir>` | Volatility 2 wndscan |
 | `shellbags` | `<case-dir>` | Volatility 2 shellbags |
 | `ldrmodules` / `loader` | `<case-dir>` | Loader anomalies |
+| `tampering` | `<case-dir>` | Replaced, deleted and disguised programs |
+| `threads` | `<case-dir>` | Suspicious threads |
+| `logging` | `<case-dir>` | Tampered event logging |
+| `hidden` | `<case-dir>` | Hidden services and drivers |
+| `amcache` | `<case-dir>` | Amcache programs and hashes |
+| `owners` | `<case-dir>` | Process owners |
 | `vadinfo` | `<case-dir> <pid>` | VAD ranges for one PID |
 | `reprocess` | `<case-dir>` | Read stored plugin output again with the current parsers |
 | `status` | `<case-dir>` | Print what was run, failed, or found nothing |

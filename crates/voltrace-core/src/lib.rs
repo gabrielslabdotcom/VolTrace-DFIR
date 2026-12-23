@@ -25,7 +25,7 @@ pub use ai::{
 pub use audit::{AuditEvent, ThreadRevision};
 pub use case::{
     address, AccountRow, Case, CaseError, ClipboardRow, CommandLineRow, ConnectionRow, ConsoleTextRow,
-    DllRow, FileRow, FindingRow, ImageRecord, JobRecord, LdrModuleRow, ModuleRow, PersistenceRow,
+    DetectionRow, DllRow, OwnerRow, FileRow, FindingRow, ImageRecord, JobRecord, LdrModuleRow, ModuleRow, PersistenceRow,
     ProcessRow, Snapshot, TimelineRow, VadRow, WindowRow,
 };
 pub use coverage::{CaseLock, CaseStatus, Coverage, DatasetRun, TraceState};

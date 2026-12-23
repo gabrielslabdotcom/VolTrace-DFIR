@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, HashSet};
 
 use voltrace_core::{
-    has_exited, normalize_path, normalize_time, AccountRow, ClipboardRow, CommandLineRow, ConnectionRow, ConsoleTextRow, DllRow, FileRow,
-    FindingRow, LdrModuleRow, ModuleRow, PersistenceRow, ProcessRow, TimelineRow, VadRow, WindowRow,
+    has_exited, normalize_path, normalize_time, AccountRow, ClipboardRow, CommandLineRow, ConnectionRow, ConsoleTextRow, DetectionRow, DllRow, FileRow,
+    FindingRow, LdrModuleRow, ModuleRow, OwnerRow, PersistenceRow, ProcessRow, TimelineRow, VadRow, WindowRow,
 };
 use serde_json::Value;
 use thiserror::Error;
@@ -334,6 +334,283 @@ pub fn parse_shimcache(stdout: &str, source: &str) -> Result<Vec<PersistenceRow>
         })
         .collect();
     recognized(rows.len(), parsed)
+}
+
+/// Programs that Windows recorded in its inventory. An entry shows that the
+/// file was present, not that it ran.
+pub fn parse_amcache(stdout: &str, source: &str) -> Result<Vec<PersistenceRow>, ParseError> {
+    let rows = parse_rows(stdout)?;
+    let parsed = rows
+        .iter()
+        .filter_map(|row| {
+            let path = first_string(row, &["path"]);
+            let product = first_string(row, &["productname"]);
+            let service = first_string(row, &["service"]);
+            let file = path.as_deref().and_then(|path| path.rsplit(['\\', '/']).next()).map(str::to_string);
+            let kind = first_string(row, &["entrytype"])?;
+            // A program is an installed product, and its path is a folder.
+            let name = if kind == "Program" { product.clone().or(file) } else { file.or(product.clone()) };
+            let name = name.or(service.clone())?;
+            let (at, at_meaning) = first_time(
+                row,
+                &[
+                    ("lastmodifytime", "Amcache entry written"),
+                    ("installtime", "installed"),
+                    ("lastmodifytime2", "file created"),
+                ],
+            );
+            let version = first_string(row, &["productversion"]);
+            Some(PersistenceRow {
+                kind: "amcache".into(),
+                name: Some(name),
+                detail: joined([
+                    Some(if kind == "Program" { "Installed program".into() } else { kind.clone() }),
+                    (kind != "Program").then_some(product).flatten(),
+                    version.map(|version| format!("version {version}")),
+                    first_string(row, &["company"]),
+                    service.map(|service| format!("service {service}")),
+                ]),
+                path,
+                at,
+                at_meaning,
+                sha1: first_string(row, &["sha1"]).and_then(|text| full_sha1(&text)),
+                source: Some(source.to_string()),
+                raw_json: serde_json::to_string(row).ok(),
+                ..PersistenceRow::default()
+            })
+        })
+        .collect();
+    recognized(rows.len(), parsed)
+}
+
+/// Volatility strips every leading zero, including those of the hash itself.
+fn full_sha1(text: &str) -> Option<String> {
+    let text = text.trim().to_ascii_lowercase();
+    let plausible = (30..=40).contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_hexdigit());
+    plausible.then(|| format!("{text:0>40}"))
+}
+
+/// The user of each process. `getsids` prints every SID in the access token,
+/// with the user first and the integrity level last.
+pub fn parse_owners(stdout: &str, source: &str) -> Result<Vec<OwnerRow>, ParseError> {
+    let rows = parse_rows(stdout)?;
+    let mut owners: Vec<OwnerRow> = Vec::new();
+    let mut unreadable = 0;
+    for row in &rows {
+        let Some(sid) = first_string(row, &["sid"]) else { continue };
+        if !sid.starts_with("S-1-") {
+            unreadable += 1;
+            continue;
+        }
+        let pid = first_i64(row, &["pid"]);
+        let process = first_string(row, &["process"]);
+        let level = sid.strip_prefix("S-1-16-").map(|level| integrity(level.parse().unwrap_or(0)));
+        let known = owners.last_mut().filter(|owner| owner.pid == pid && owner.process == process);
+        match (known, level) {
+            (Some(owner), Some(level)) => owner.integrity = Some(level.into()),
+            (Some(_), None) | (None, Some(_)) => {}
+            (None, None) => owners.push(OwnerRow {
+                pid,
+                process,
+                name: account_name(&sid, first_string(row, &["name"])),
+                sid,
+                integrity: None,
+                source: Some(source.to_string()),
+            }),
+        }
+    }
+    recognized(rows.len() - unreadable, owners)
+}
+
+fn integrity(level: i64) -> &'static str {
+    match level {
+        ..0x1000 => "Untrusted",
+        0x1000..0x2000 => "Low",
+        0x2000..0x3000 => "Medium",
+        0x3000..0x4000 => "High",
+        _ => "System",
+    }
+}
+
+/// Volatility gives two service accounts the same name, and has none for some
+/// built-in ones.
+fn account_name(sid: &str, given: Option<String>) -> Option<String> {
+    let name = match sid {
+        "S-1-5-18" => "Local System",
+        "S-1-5-19" => "Local Service",
+        "S-1-5-20" => "Network Service",
+        _ if sid.starts_with("S-1-5-90-") => "Window Manager",
+        _ if sid.starts_with("S-1-5-96-") => "Font Driver Host",
+        _ => return given,
+    };
+    Some(name.into())
+}
+
+/// Rows of the detection plugins, reduced to what was seen. The rules decide
+/// what it means.
+pub fn parse_detections(kind: &str, stdout: &str, source: &str) -> Result<Vec<DetectionRow>, ParseError> {
+    let rows = parse_rows(stdout)?;
+    let parsed = rows.iter().filter_map(|row| {
+        let found = DetectionRow {
+            kind: kind.into(),
+            pid: first_i64(row, &["pid"]),
+            name: first_string(row, &["process", "eprocessimagefilename"]),
+            source: Some(source.to_string()),
+            raw_json: serde_json::to_string(row).ok(),
+            ..DetectionRow::default()
+        };
+        let note = first_string(row, &["notes", "note"]);
+        let file = |text: Option<String>| text.filter(|path| !path.starts_with("<Non-File"));
+        match kind {
+            "hollowing" => {
+                let note = note?;
+                let finding = if note.contains("ImageBaseAddress") {
+                    "base"
+                } else if note.contains("for DLL") {
+                    "library"
+                } else {
+                    "program"
+                };
+                let path = note.split_once(" with path ").map(|(_, path)| path.trim().to_string());
+                Some(DetectionRow { finding: finding.into(), path: file(path), detail: Some(note), ..found })
+            }
+            "ghosting" => {
+                let pending = first_i64(row, &["deletepending"]) == Some(1);
+                let on_close = first_i64(row, &["deleteonclose"]) == Some(1);
+                Some(DetectionRow {
+                    finding: if pending || on_close { "deleted" } else { "no_file" }.into(),
+                    address: first_offset(row, &["base"]),
+                    path: first_string(row, &["path"]),
+                    detail: joined([
+                        pending.then(|| "Waiting to be deleted".into()),
+                        on_close.then(|| "Deleted when closed".into()),
+                        (!pending && !on_close).then(|| "No file object".into()),
+                    ]),
+                    ..found
+                })
+            }
+            "threads" => {
+                let note = note?;
+                let finding = if note.contains("not backed by a file") {
+                    "no_file"
+                } else if note.contains("not the process executable") {
+                    "other_program"
+                } else {
+                    "protection"
+                };
+                let thread = first_i64(row, &["tid"]).map(|tid| format!("Thread {tid}"));
+                // One message in Volatility 2.28 prints its placeholder as is.
+                let note = note.replace("({vad_base:#x}) ", "");
+                Some(DetectionRow {
+                    finding: finding.into(),
+                    address: first_offset(row, &["address"]),
+                    path: file(first_string(row, &["vadpath"])),
+                    detail: joined([thread, Some(note)]),
+                    ..found
+                })
+            }
+            "etwpatch" => {
+                let opcode = first_string(row, &["opcode"])?;
+                let function = first_string(row, &["function"])?;
+                let dll = first_string(row, &["dll"]).unwrap_or_default();
+                let finding = if opcode.to_ascii_uppercase().contains("RET") { "return" } else { "jump" };
+                Some(DetectionRow {
+                    finding: finding.into(),
+                    address: first_offset(row, &["offset"]),
+                    detail: Some(format!("{dll}!{function} starts with {opcode}")),
+                    ..found
+                })
+            }
+            "svcdiff" => Some(DetectionRow {
+                finding: "hidden".into(),
+                name: Some(first_string(row, &["name", "display"])?),
+                address: first_offset(row, &["offset"]),
+                path: first_string(row, &["binaryregistry", "binary", "dll"]),
+                detail: joined([
+                    first_string(row, &["display"]),
+                    first_string(row, &["state"]),
+                    first_string(row, &["start"]),
+                ]),
+                ..found
+            }),
+            "drivermodule" => {
+                let known = first_bool(row, &["knownexception"]) == Some(true);
+                let name = first_string(row, &["drivername", "alternativename", "servicekey"])?;
+                Some(DetectionRow {
+                    finding: if known { "known" } else { "unknown" }.into(),
+                    name: Some(name),
+                    address: first_offset(row, &["offset"]),
+                    detail: joined([
+                        first_string(row, &["alternativename"]),
+                        first_string(row, &["servicekey"]).map(|key| format!("service {key}")),
+                        known.then(|| "Volatility knows this driver to be normal".into()),
+                    ]),
+                    ..found
+                })
+            }
+            _ => None,
+        }
+    });
+    recognized(rows.len(), parsed.collect())
+}
+
+/// Processes whose own record names another program than the kernel's record.
+/// Also returns how many processes had both records.
+///
+/// `pebmasquerade` prints both paths for every process. Its two "spoofed"
+/// columns only compare text lengths, and Volatility 2.28 has them swapped.
+pub fn parse_masquerade(stdout: &str, source: &str) -> Result<(Vec<DetectionRow>, usize, usize), ParseError> {
+    let rows = parse_rows(stdout)?;
+    let mut found = Vec::new();
+    let mut compared = 0;
+    let mut recognized_rows = 0;
+    for row in &rows {
+        let pid = first_i64(row, &["pid"]);
+        recognized_rows += usize::from(pid.is_some());
+        let kernel = first_string(row, &["eprocessseauditimagefilename"]);
+        let claimed = first_string(row, &["pebimagefilepath"]);
+        let (Some(kernel), Some(claimed)) = (kernel, claimed) else { continue };
+        compared += 1;
+        let Some(finding) = other_program(&kernel, &claimed) else { continue };
+        found.push(DetectionRow {
+            kind: "masquerade".into(),
+            finding: finding.into(),
+            pid,
+            name: first_string(row, &["eprocessimagefilename"]),
+            path: Some(kernel),
+            detail: Some(format!("The process says it is {claimed}")),
+            source: Some(source.to_string()),
+            raw_json: serde_json::to_string(row).ok(),
+            ..DetectionRow::default()
+        });
+    }
+    if !rows.is_empty() && recognized_rows == 0 {
+        return Err(ParseError::UnknownColumns(rows.len()));
+    }
+    Ok((found, compared, rows.len()))
+}
+
+/// How two paths for one program differ. `None` when they agree or when the
+/// text cannot settle it.
+fn other_program(kernel: &str, claimed: &str) -> Option<&'static str> {
+    let clean = |path: &str| {
+        let path = normalize_path(path).to_lowercase();
+        // 32-bit programs see SysWOW64 as System32.
+        let path = path.replace(r"\syswow64\", r"\system32\");
+        path.strip_prefix(r"\\").map(|rest| format!(r"\{rest}")).unwrap_or(path)
+    };
+    let (kernel, claimed) = (clean(kernel), clean(claimed));
+    let split = |path: &str| match path.rsplit_once('\\') {
+        Some((folder, file)) => (Some(folder.to_string()), file.to_string()),
+        None => (None, path.to_string()),
+    };
+    let ((folder, file), (claimed_folder, claimed_file)) = (split(&kernel), split(&claimed));
+    // PROGRA~1 and similar short names stand for another name.
+    if file != claimed_file {
+        return (!file.contains('~') && !claimed_file.contains('~')).then_some("name");
+    }
+    let (folder, claimed_folder) = (folder?, claimed_folder?);
+    (folder != claimed_folder && !folder.contains('~') && !claimed_folder.contains('~')).then_some("folder")
 }
 
 pub fn parse_console_text(stdout: &str, source: &str) -> Result<Vec<ConsoleTextRow>, ParseError> {
@@ -1880,6 +2157,34 @@ HomeGroupUser$:1002:aad3b435b51404eeaad3b435b51404ee:91c34c06b7988e216c3bfeb9530
         let row = &parse_timeliner(raw, "volatility2").unwrap()[0];
         assert_eq!(row.summary, "[PROCESS] smss.exe PID: 368/PPID: 4");
         assert_eq!(row.pid, Some(368));
+    }
+
+    #[test]
+    fn only_a_real_difference_in_program_paths_counts() {
+        let cases = [
+            (r"\Device\HarddiskVolume3\Windows\System32\wbem\WmiPrvSE.exe", r"C:\WINDOWS\system32\wbem\wmiprvse.exe", None),
+            (r"\Device\HarddiskVolume1\Windows\System32\smss.exe", r"\SystemRoot\System32\smss.exe", None),
+            (r"\Device\HarddiskVolume3\Windows\SysWOW64\cmd.exe", r"C:\Windows\System32\cmd.exe", None),
+            (r"\Device\HarddiskVolume3\Program Files\App\a.exe", r"C:\PROGRA~1\App\a.exe", None),
+            (r"\Device\HarddiskVolume3\Program Files\Long name.exe", r"C:\Program Files\LONGNA~1.EXE", None),
+            (r"\Device\Mup\server\share\a.exe", r"\\server\share\a.exe", None),
+            (r"\Device\HarddiskVolume3\Users\É\a.exe", r"C:\Users\é\a.exe", None),
+            (r"\Device\HarddiskVolume3\Users\a\x.exe", r"C:\Windows\System32\svchost.exe", Some("name")),
+            (r"\Device\HarddiskVolume3\Users\a\svchost.exe", r"C:\Windows\System32\svchost.exe", Some("folder")),
+        ];
+        for (kernel, claimed, expected) in cases {
+            assert_eq!(other_program(kernel, claimed), expected, "{kernel} and {claimed}");
+        }
+    }
+
+    #[test]
+    fn owners_and_hashes_are_read_in_full() {
+        let raw = r#"[{"PID":1,"Process":"a","SID":"S-1-5-20","Name":"NT Authority"},{"PID":1,"Process":"a","SID":"S-1-16-8448","Name":""},{"PID":2,"Process":"b","SID":"S-1-5-21-7-7-7-1001","Name":""}]"#;
+        let owners = parse_owners(raw, "volatility3").unwrap();
+        assert_eq!((owners[0].name.as_deref(), owners[0].integrity.as_deref()), (Some("Network Service"), Some("Medium")));
+        assert_eq!((owners[1].name.as_deref(), owners[1].sid.as_str()), (None, "S-1-5-21-7-7-7-1001"));
+        assert_eq!(full_sha1(&"a".repeat(38)), Some(format!("00{}", "a".repeat(38))));
+        assert_eq!(full_sha1("not a hash"), None);
     }
 
     #[test]

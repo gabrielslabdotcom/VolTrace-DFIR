@@ -7,7 +7,7 @@ import { ago, count, duration, message } from "../lib/format";
 import { leavesComputer } from "../views/Report";
 
 const RESULT: Record<string, string> = {
-  running: "Running", failed: "Failed last time", interrupted: "Interrupted", stopped: "Stopped", unsupported: "Not supported", outdated: "Read by an older version", empty: "None found", not_run: "Not run",
+  running: "Running", failed: "Failed last time", interrupted: "Interrupted", stopped: "Stopped", unsupported: "Not supported", partly: "Partly checked", outdated: "Read by an older version", empty: "None found", not_run: "Not run",
 };
 
 export function RunDialog({ snap, initial, volatility2, onRun, onClose }: {
@@ -16,7 +16,7 @@ export function RunDialog({ snap, initial, volatility2, onRun, onClose }: {
   const blocked = vol2Blocked(snap, volatility2);
   const results = (id: string) => snap.coverage.filter((item) => DATASETS[item.key]?.job === id || (id === "connscan" && item.key === "network"));
   const [chosen, setChosen] = useState(() => new Set(
-    initial.length ? initial : JOBS.filter((job) => !job.vol2 && !["found", "empty", "unsupported"].includes(combinedStatus(results(job.id)))).map((job) => job.id)));
+    initial.length ? initial : JOBS.filter((job) => !job.vol2 && !job.slow && (["failed", "interrupted", "stopped", "outdated"].includes(combinedStatus(results(job.id))) || results(job.id).some((item) => item.status === "not_run"))).map((job) => job.id)));
   const ready = JOBS.filter((job) => chosen.has(job.id) && !(job.vol2 && blocked)).map((job) => job.id);
   const group = (vol2: boolean) => JOBS.filter((job) => Boolean(job.vol2) === vol2).map((job) => {
     const items = results(job.id);
@@ -33,7 +33,7 @@ export function RunDialog({ snap, initial, volatility2, onRun, onClose }: {
             return next;
           })}
         />
-        <span><strong>{job.label}</strong><small>{job.about}</small></span>
+        <span><strong>{job.label}</strong><small>{job.about}{job.slow && ". Takes several minutes"}</small></span>
         <span className="result" data-status={status}>{RESULT[status] ?? count(total, "row")}</span>
       </label>
     );

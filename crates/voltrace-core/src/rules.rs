@@ -6,7 +6,7 @@ use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::case::{ConnectionRow, FindingRow, LdrModuleRow, ProcessRow};
+use crate::case::{ConnectionRow, DetectionRow, FindingRow, LdrModuleRow, ProcessRow};
 use crate::link::{has_exited, same_name};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -367,6 +367,78 @@ fn starts_with_mz(row: &FindingRow) -> bool {
     notes.contains("mz header") || bytes.eq_ignore_ascii_case("4d5a")
 }
 
+/// Judge one row from a detection plugin. `None` means it is known to be normal.
+pub fn detection_flag(row: &DetectionRow) -> Option<Flag> {
+    let main_program = row.path.as_deref().is_none_or(|path| {
+        let name = row.name.as_deref().unwrap_or("").to_ascii_lowercase();
+        same_name(&name, leaf(&normalize_path(path)))
+    });
+    let (label, severity, weight, reason) = match (row.kind.as_str(), row.finding.as_str()) {
+        ("hollowing", "base") => (
+            "REPLACED", "high", 35,
+            "The process points to a different main program than the one Windows started, as when it was replaced",
+        ),
+        ("hollowing", "program") => (
+            "REPLACED", "high", 35,
+            "The main program is not mapped the way Windows maps programs, as when it was replaced",
+        ),
+        ("hollowing", _) => (
+            "REPLACED", "medium", 15,
+            "A listed DLL is not mapped the way Windows maps DLLs. Security tools can cause this too",
+        ),
+        ("ghosting", "deleted") if main_program => (
+            "DELETED FILE", "high", 35,
+            "The program is running, but its file was set to be deleted, which hides it from disk scans",
+        ),
+        ("ghosting", "deleted") => (
+            "DELETED FILE", "medium", 15,
+            "A loaded file was set to be deleted. Installers and updaters do this too",
+        ),
+        ("ghosting", _) => (
+            "DELETED FILE", "medium", 20,
+            "Windows has no file for the main program. The file was removed, or this part of memory is damaged",
+        ),
+        ("masquerade", "name") => (
+            "DISGUISED", "high", 35,
+            "The process claims to be a different program than the one Windows started",
+        ),
+        ("masquerade", _) => (
+            "DISGUISED", "low", 0,
+            "The process gives a different folder than Windows recorded. Folder links and network drives do this too",
+        ),
+        ("threads", "other_program") => (
+            "THREAD", "medium", 25,
+            "A thread started in a second program mapped into the process",
+        ),
+        ("threads", "no_file") => (
+            "THREAD", "medium", 20,
+            "A thread started in memory with no file behind it, as injected code does. Some script engines do this too",
+        ),
+        ("threads", _) => (
+            "THREAD", "medium", 15,
+            "A thread started in memory that is not mapped the way Windows maps programs",
+        ),
+        ("etwpatch", "return") => (
+            "LOGGING", "high", 35,
+            "An event logging function returns at once, so the process can hide what it does",
+        ),
+        ("etwpatch", _) => (
+            "LOGGING", "medium", 15,
+            "An event logging function jumps to other code. Security tools do this too",
+        ),
+        ("svcdiff", _) => (
+            "HIDDEN SERVICE", "medium", 25,
+            "Found in memory but missing from the list of services. A service deleted earlier can look the same",
+        ),
+        ("drivermodule", "unknown") => (
+            "HIDDEN DRIVER", "medium", 25,
+            "The driver's code is outside every listed kernel module, as when a rootkit hides its module",
+        ),
+        _ => return None,
+    };
+    Some(Flag::new(label, severity, weight, reason))
+}
+
 /// Where the far end of a connection is.
 pub fn connection_scope(row: &ConnectionRow) -> &'static str {
     let state = row.state.as_deref().unwrap_or("").to_ascii_uppercase();
@@ -418,6 +490,7 @@ pub struct ProcessEvidence<'a> {
     pub findings: Vec<&'a FindingRow>,
     pub loader: Vec<&'a Flag>,
     pub connections: Vec<&'a str>,
+    pub detections: Vec<Flag>,
 }
 
 /// All flags for one process, most severe first.
@@ -473,6 +546,26 @@ pub fn process_flags(
             12 + count.min(3) as i32 * 4,
             format!("{count} loader mismatch{}. {}", if count == 1 { "" } else { "es" }, first.reason),
         ));
+    }
+    // One flag for each kind of tampering, with the most serious reason.
+    let mut detected: Vec<(Flag, i32)> = Vec::new();
+    for flag in evidence.detections.iter().filter(|flag| notable(flag)) {
+        match detected.iter_mut().find(|(known, _)| known.label == flag.label) {
+            Some((known, count)) => {
+                *count += 1;
+                if flag.weight > known.weight {
+                    *known = flag.clone();
+                }
+            }
+            None => detected.push((flag.clone(), 1)),
+        }
+    }
+    for (mut flag, count) in detected {
+        flag.weight += (count - 1).min(3) * 2;
+        if count > 1 {
+            flag.reason = format!("{count} signs. {}", flag.reason);
+        }
+        flags.push(flag);
     }
     let suspicious = !flags.is_empty();
     let public = evidence.connections.iter().filter(|scope| **scope == "public").count();

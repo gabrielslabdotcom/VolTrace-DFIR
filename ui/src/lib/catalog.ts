@@ -1,7 +1,7 @@
 import type { Coverage, Snapshot } from "../api";
 
 export type ViewId =
-  | "overview" | "processes" | "consoles" | "windows" | "network" | "injections" | "loader" | "modules"
+  | "overview" | "processes" | "consoles" | "windows" | "network" | "injections" | "tampering" | "loader" | "modules"
   | "files" | "persistence" | "history" | "shellbags" | "clipboard" | "accounts" | "timeline" | "trace"
   | "threads" | "report";
 
@@ -12,7 +12,7 @@ export const NAV: { group: string; items: NavItem[] }[] = [
   {
     group: "Execution",
     items: [
-      { id: "processes", label: "Processes", datasets: ["processes", "psxview", "cmdline"] },
+      { id: "processes", label: "Processes", datasets: ["processes", "psxview", "cmdline", "owners"] },
       { id: "consoles", label: "Console text", datasets: ["consoles"] },
       { id: "windows", label: "Windows", datasets: ["wndscan"] },
     ],
@@ -22,6 +22,7 @@ export const NAV: { group: string; items: NavItem[] }[] = [
     group: "Memory",
     items: [
       { id: "injections", label: "Injections", datasets: ["injections"] },
+      { id: "tampering", label: "Tampering", datasets: ["masquerade", "ghosting", "hollowing", "threads", "etwpatch", "svcdiff", "drivermodule"] },
       { id: "loader", label: "Loader", datasets: ["ldrmodules"] },
       { id: "modules", label: "Kernel modules", datasets: ["modules"] },
       { id: "files", label: "Files", datasets: ["filescan"] },
@@ -31,7 +32,7 @@ export const NAV: { group: string; items: NavItem[] }[] = [
   {
     group: "User activity",
     items: [
-      { id: "history", label: "Program history", datasets: ["userassist", "shimcache"] },
+      { id: "history", label: "Program history", datasets: ["userassist", "shimcache", "amcache"] },
       { id: "shellbags", label: "Shellbags", datasets: ["shellbags"] },
       { id: "clipboard", label: "Clipboard", datasets: ["clipboard"] },
       { id: "accounts", label: "Accounts", datasets: ["sam", "lsa", "cached"] },
@@ -72,9 +73,18 @@ export const DATASETS: Record<string, { label: string; job: string }> = {
   filescan: { label: "Files", job: "filescan" },
   timeliner: { label: "Timeliner", job: "timeliner" },
   wndscan: { label: "Windows", job: "wndscan" },
+  masquerade: { label: "Disguised programs", job: "tampering" },
+  ghosting: { label: "Deleted program files", job: "tampering" },
+  hollowing: { label: "Replaced programs", job: "tampering" },
+  threads: { label: "Suspicious threads", job: "threads" },
+  etwpatch: { label: "Tampered logging", job: "logging" },
+  svcdiff: { label: "Hidden services", job: "hidden" },
+  drivermodule: { label: "Hidden drivers", job: "hidden" },
+  amcache: { label: "Amcache", job: "amcache" },
+  owners: { label: "Process owners", job: "owners" },
 };
 
-export type JobChoice = { id: string; label: string; about: string; vol2?: boolean };
+export type JobChoice = { id: string; label: string; about: string; vol2?: boolean; /** Not chosen for you, because it takes several minutes. */ slow?: boolean };
 
 export const JOBS: JobChoice[] = [
   { id: "processes", label: "Processes", about: "Process list, hidden process scan and command lines" },
@@ -85,6 +95,12 @@ export const JOBS: JobChoice[] = [
   { id: "consoles", label: "Console text", about: "Commands and screen text from console windows" },
   { id: "dlls", label: "DLLs", about: "DLLs loaded in every process" },
   { id: "modules", label: "Kernel modules", about: "Loaded drivers" },
+  { id: "owners", label: "Process owners", about: "The account each process runs as" },
+  { id: "amcache", label: "Amcache", about: "Programs present on the computer, with SHA-1" },
+  { id: "hidden", label: "Hidden services and drivers", about: "Missing from the lists Windows keeps" },
+  { id: "tampering", label: "Process tampering", about: "Replaced, deleted and disguised programs", slow: true },
+  { id: "threads", label: "Suspicious threads", about: "Threads that started in unexpected memory", slow: true },
+  { id: "logging", label: "Tampered logging", about: "Event logging functions changed in memory", slow: true },
   { id: "connscan", label: "Connections (Windows XP)", about: "Replaces the stored connections", vol2: true },
   { id: "filescan", label: "Files", about: "File objects in memory", vol2: true },
   { id: "timeliner", label: "Timeliner", about: "Extra timeline events", vol2: true },
@@ -114,13 +130,17 @@ export function coverageFor(snap: Snapshot | null, keys: string[]): Coverage[] {
 }
 
 /** The worst news first: a failure must not hide behind a count. */
-export function combinedStatus(items: Coverage[]): Coverage["status"] | "outdated" {
-  for (const status of ["running", "failed", "interrupted", "stopped", "unsupported"] as const) {
+export function combinedStatus(items: Coverage[]): Coverage["status"] | "outdated" | "partly" {
+  for (const status of ["running", "failed", "interrupted", "stopped"] as const) {
     if (items.some((item) => item.status === status)) return status;
   }
+  const checked = items.filter((item) => item.status === "found" || item.status === "empty");
+  if (!checked.length) return items.some((item) => item.status === "unsupported") ? "unsupported" : "not_run";
   if (items.some((item) => item.outdated)) return "outdated";
-  if (items.some((item) => item.status === "found")) return "found";
-  return items.some((item) => item.status === "empty") ? "empty" : "not_run";
+  // A count or "None" would be wrong while some of the checks have not run.
+  // Owners only add a column, so the process list is complete without them.
+  if (items.some((item) => !checked.includes(item) && item.key !== "owners")) return "partly";
+  return checked.some((item) => item.status === "found") ? "found" : "empty";
 }
 
 export function statusText(item: Coverage): string {

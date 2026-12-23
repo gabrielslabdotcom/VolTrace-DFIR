@@ -134,6 +134,13 @@ function NoRows({ items, timeline, onRun, busy }: { items: Coverage[]; timeline:
   switch (combinedStatus(items)) {
     case "running": return <Empty title="Running"><p>Rows appear when the plugin finishes.</p></Empty>;
     case "empty": return <Empty title="None found"><p>The plugin ran and returned no rows.</p></Empty>;
+    case "partly":
+      return (
+        <Empty title="None found so far">
+          <p>Some of these checks have not run, or do not support this image. The line above shows which.</p>
+          {items.some((item) => item.status === "not_run") && <button type="button" disabled={busy} onClick={onRun}>Choose plugins</button>}
+        </Empty>
+      );
     case "unsupported":
       return (
         <Empty title="Not supported for this image">

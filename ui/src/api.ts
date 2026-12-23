@@ -76,7 +76,13 @@ export type ProcessRow = {
   commandLine: string | null;
   exePath: string | null;
   parentId: string | null;
+  owner: OwnerRow | null;
+  /** Amcache's hash for a file at the same path. */
+  amcacheSha1: string | null;
 };
+
+/** The account a process runs as. */
+export type OwnerRow = { sid: string; name: string | null; integrity: string | null };
 
 export type ConnectionRow = {
   proto: string | null;
@@ -171,6 +177,9 @@ export type PersistenceRow = {
   source: string | null;
   rawJson: string | null;
   atMeaning: string | null;
+  /** Set for Amcache rows only. */
+  sha1: string | null;
+  amcacheSha1: string | null;
   observationId: string | null;
   rowId: number | null;
   link: ProcessLink | null;
@@ -233,6 +242,22 @@ export type LdrModuleRow = {
   flags: Flag[];
 };
 
+export type DetectionRow = {
+  kind: string;
+  finding: string;
+  pid: number | null;
+  name: string | null;
+  address: string | null;
+  path: string | null;
+  detail: string | null;
+  source: string | null;
+  rawJson: string | null;
+  observationId: string | null;
+  rowId: number | null;
+  link: ProcessLink | null;
+  flags: Flag[];
+};
+
 export type VadRow = {
   pid: number | null;
   process: string | null;
@@ -267,6 +292,7 @@ export type Snapshot = {
   files: FileRow[];
   windows: WindowRow[];
   ldrModules: LdrModuleRow[];
+  detections: DetectionRow[];
   hiddenScan: string | null;
   vol2Profile: string | null;
   coverage: Coverage[];

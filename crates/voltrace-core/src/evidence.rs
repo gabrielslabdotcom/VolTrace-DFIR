@@ -8,14 +8,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::case::{
-    Case, CaseError, ConnectionRow, ConsoleTextRow, FileRow, FindingRow, LdrModuleRow,
+    Case, CaseError, ConnectionRow, ConsoleTextRow, DetectionRow, FileRow, FindingRow, LdrModuleRow,
     PersistenceRow, ProcessRow, WindowRow,
 };
 use crate::trace::app_version;
 
 pub const IDENTITY_VERSION: &str = "v1";
 pub const PARSER_VERSION: &str = "3";
-pub const RULESET_VERSION: &str = "3";
+pub const RULESET_VERSION: &str = "4";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -224,13 +224,42 @@ pub fn persistence_locator(row: &PersistenceRow, index_hint: usize) -> String {
 }
 
 pub fn persistence_canonical(row: &PersistenceRow) -> serde_json::Value {
-    serde_json::json!({
+    let mut value = serde_json::json!({
         "kind": row.kind,
         "name": row.name,
         "detail": row.detail,
         "path": row.path,
         "pid": row.pid,
         "at": row.at,
+        "source": row.source,
+    });
+    // Added only when present, so the IDs of older rows do not change.
+    if let Some(sha1) = &row.sha1 {
+        value["sha1"] = sha1.as_str().into();
+    }
+    value
+}
+
+pub fn detection_locator(row: &DetectionRow) -> String {
+    format!(
+        "kind={}|pid={}|name={}|address={}|path={}",
+        row.kind,
+        row.pid.map(|p| p.to_string()).unwrap_or_default(),
+        norm(row.name.as_deref()),
+        norm(row.address.as_deref()),
+        norm(row.path.as_deref())
+    )
+}
+
+pub fn detection_canonical(row: &DetectionRow) -> serde_json::Value {
+    serde_json::json!({
+        "kind": row.kind,
+        "finding": row.finding,
+        "pid": row.pid,
+        "name": row.name,
+        "address": row.address,
+        "path": row.path,
+        "detail": row.detail,
         "source": row.source,
     })
 }
@@ -304,6 +333,10 @@ pub fn loader_id(image: &str, row: &LdrModuleRow) -> String {
 
 pub fn persistence_id(image: &str, row: &PersistenceRow, index: usize) -> String {
     row_id(image, "persistence", &persistence_locator(row, index), &persistence_canonical(row))
+}
+
+pub fn detection_id(image: &str, row: &DetectionRow) -> String {
+    row_id(image, "detection", &detection_locator(row), &detection_canonical(row))
 }
 
 pub fn console_id(image: &str, row: &ConsoleTextRow, index: usize) -> String {
@@ -785,6 +818,21 @@ impl Case {
             pid: row.pid,
         });
         self.store_observations("persistence", rows, run_id, artifact_id)
+    }
+
+    pub fn upsert_observations_for_detections(
+        &self,
+        rows: &[DetectionRow],
+        run_id: Option<i64>,
+        artifact_id: Option<i64>,
+    ) -> Result<Vec<String>, CaseError> {
+        let rows = rows.iter().map(|row| NewObservation {
+            locator: detection_locator(row),
+            canonical: detection_canonical(row),
+            label: row.name.clone(),
+            pid: row.pid,
+        });
+        self.store_observations("detection", rows, run_id, artifact_id)
     }
 
     pub fn upsert_observations_for_console(

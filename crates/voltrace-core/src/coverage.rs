@@ -89,6 +89,15 @@ const DATASETS: &[(&str, &str, &str)] = &[
     ("filescan", "files", "1"),
     ("timeliner", "timeline", "kind = 'timeliner'"),
     ("wndscan", "windows", "1"),
+    ("masquerade", "detections", "kind = 'masquerade'"),
+    ("ghosting", "detections", "kind = 'ghosting'"),
+    ("hollowing", "detections", "kind = 'hollowing'"),
+    ("threads", "detections", "kind = 'threads'"),
+    ("etwpatch", "detections", "kind = 'etwpatch'"),
+    ("svcdiff", "detections", "kind = 'svcdiff'"),
+    ("drivermodule", "detections", "kind = 'drivermodule'"),
+    ("amcache", "persistence", "kind = 'amcache'"),
+    ("owners", "process_owners", "1"),
 ];
 
 /// Tables that hold evidence derived from the current image.
@@ -107,6 +116,8 @@ const EVIDENCE_TABLES: &[&str] = &[
     "files",
     "windows",
     "vads",
+    "detections",
+    "process_owners",
     "timeline",
     "dataset_runs",
 ];
@@ -406,6 +417,7 @@ impl Case {
             "persistence" => "persistence",
             "ldr_modules" => "ldr_modules",
             "vads" => "vads",
+            "detections" => "detections",
             _ => return Err(CaseError::Message(format!("no raw rows for {dataset}"))),
         };
         let raw: Option<Option<String>> = self

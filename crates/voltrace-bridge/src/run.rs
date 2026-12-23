@@ -55,6 +55,12 @@ pub enum JobKind {
     Shellbags,
     LdrModules,
     VadInfo,
+    Tampering,
+    Threads,
+    Logging,
+    Hidden,
+    Amcache,
+    Owners,
 }
 
 impl JobKind {
@@ -82,6 +88,12 @@ impl JobKind {
             "shellbags" => Some(Self::Shellbags),
             "ldrmodules" | "loader" => Some(Self::LdrModules),
             "vadinfo" => Some(Self::VadInfo),
+            "tampering" => Some(Self::Tampering),
+            "threads" => Some(Self::Threads),
+            "logging" => Some(Self::Logging),
+            "hidden" => Some(Self::Hidden),
+            "amcache" => Some(Self::Amcache),
+            "owners" => Some(Self::Owners),
             _ => None,
         }
     }
@@ -269,6 +281,22 @@ fn dispatch(case: &Case, kind: JobKind) -> Result<(), BridgeError> {
         JobKind::Wndscan => run_vol2(case, "wndscan", "wndscan", true),
         JobKind::Shellbags => run_vol2(case, "shellbags", "shellbags", true),
         JobKind::LdrModules => run_ldr_modules(case),
+        // Quickest first, so results appear while the slow ones run.
+        JobKind::Tampering => all(vec![
+            run_vol3(case, "masquerade", "pebmasquerade", &["windows.malware.pebmasquerade"]),
+            run_malware(case, "ghosting", "processghosting"),
+            run_malware(case, "hollowing", "hollowprocesses"),
+        ]),
+        JobKind::Threads => run_malware(case, "threads", "suspicious_threads"),
+        JobKind::Logging => run_vol3(case, "etwpatch", "etwpatch", &["windows.etwpatch"]),
+        JobKind::Hidden => all(vec![
+            run_malware(case, "svcdiff", "svcdiff"),
+            run_malware(case, "drivermodule", "drivermodule"),
+        ]),
+        JobKind::Amcache => {
+            run_vol3(case, "amcache", "amcache", &["windows.registry.amcache", "windows.amcache"])
+        }
+        JobKind::Owners => run_vol3(case, "owners", "getsids", &["windows.getsids"]),
         JobKind::VadInfo => Err(BridgeError::Message(
             "VAD detail needs a process. Select a process and load VADs.".into(),
         )),
@@ -458,6 +486,12 @@ fn succeeded(run: PluginRun) -> Result<PluginRun, BridgeError> {
                 .into(),
         ));
     }
+    if parse::plugin_missing(&run.stderr, run.status) {
+        return Err(BridgeError::Message(format!(
+            "This copy of Volatility 3 does not have {}. A newer version may.",
+            run.plugin
+        )));
+    }
     if let Some(reason) = parse::unsupported(&run.stderr) {
         return Err(BridgeError::Unsupported(format!("{} does not support this image. {reason}", run.plugin)));
     }
@@ -476,6 +510,12 @@ fn run_vol3(case: &Case, kind: &str, slug: &str, names: &[&str]) -> Result<(), B
         succeeded(session.vol3(slug, names, &[])?)?;
         Ok(())
     })
+}
+
+/// Plugins that newer versions of Volatility 3 moved into `windows.malware`.
+fn run_malware(case: &Case, kind: &str, plugin: &str) -> Result<(), BridgeError> {
+    let (new, old) = (format!("windows.malware.{plugin}"), format!("windows.{plugin}"));
+    run_vol3(case, kind, plugin, &[&new, &old])
 }
 
 fn run_vol2(case: &Case, kind: &str, plugin: &str, json: bool) -> Result<(), BridgeError> {
@@ -683,6 +723,7 @@ fn store(case: &Case, kind: &str, run: i64, outputs: &[Output]) -> Result<Stored
     let artifact = first.and_then(Output::artifact_id);
     let run_id = Some(run);
     let mut from = 0;
+    let mut compared = None;
     let (count, label) = match kind {
         "processes" => {
             from = outputs
@@ -778,17 +819,49 @@ fn store(case: &Case, kind: &str, run: i64, outputs: &[Output]) -> Result<Stored
             case.replace_dlls(&rows)?;
             (rows.len(), "DLLs")
         }
-        "services" | "tasks" | "userassist" | "shimcache" | "shellbags" => {
+        "services" | "tasks" | "userassist" | "shimcache" | "shellbags" | "amcache" => {
             let (name, rows, label) = match kind {
                 "services" => ("service", parse::parse_services(text, source)?, "services"),
                 "tasks" => ("task", parse::parse_tasks(text, source)?, "scheduled tasks"),
                 "userassist" => ("userassist", parse::parse_userassist(text, source)?, "UserAssist entries"),
                 "shimcache" => ("shimcache", parse::parse_shimcache(text, source)?, "Shimcache entries"),
+                "amcache" => ("amcache", parse::parse_amcache(text, source)?, "Amcache entries"),
                 _ => ("shellbag", parse::parse_shellbags(text, source)?, "shellbags"),
             };
             case.replace_persistence(name, &rows)?;
             case.upsert_observations_for_persistence(&rows, run_id, artifact)?;
             (rows.len(), label)
+        }
+        "masquerade" => {
+            let (rows, both, processes) = parse::parse_masquerade(text, source)?;
+            if both == 0 && processes > 0 {
+                return Err(BridgeError::Unsupported(
+                    "No process had both program paths in memory, so nothing could be compared.".into(),
+                ));
+            }
+            compared = Some(format!("{both} of {processes} processes had both paths in memory and were compared"));
+            case.replace_detections(kind, &rows)?;
+            case.upsert_observations_for_detections(&rows, run_id, artifact)?;
+            (rows.len(), "disguised programs")
+        }
+        "ghosting" | "hollowing" | "threads" | "etwpatch" | "svcdiff" | "drivermodule" => {
+            let rows = parse::parse_detections(kind, text, source)?;
+            case.replace_detections(kind, &rows)?;
+            case.upsert_observations_for_detections(&rows, run_id, artifact)?;
+            let label = match kind {
+                "ghosting" => "deleted program files",
+                "hollowing" => "signs of replaced programs",
+                "threads" => "signs of suspicious threads",
+                "etwpatch" => "changed logging functions",
+                "svcdiff" => "hidden services",
+                _ => "drivers without a listed module",
+            };
+            (rows.len(), label)
+        }
+        "owners" => {
+            let rows = parse::parse_owners(text, source)?;
+            case.replace_owners(&rows)?;
+            (rows.len(), "process owners")
         }
         "runkeys" => {
             // One output per registry key.
@@ -867,7 +940,10 @@ fn store(case: &Case, kind: &str, run: i64, outputs: &[Output]) -> Result<Stored
     }
     case.rebuild_timeline()?;
     Ok(Stored {
-        summary: format!("{count} {label}"),
+        summary: match compared {
+            Some(note) => format!("{count} {label}. {note}"),
+            None => format!("{count} {label}"),
+        },
         rows: count,
         from,
     })
@@ -897,7 +973,8 @@ fn with_scan_details(row: ProcessRow, scanned: &[ProcessRow]) -> ProcessRow {
 const DATASET_KINDS: &[&str] = &[
     "processes", "psxview", "cmdline", "network", "injections", "ldrmodules", "modules", "dlls", "services",
     "tasks", "runkeys", "userassist", "shimcache", "shellbags", "consoles", "clipboard", "sam", "lsa", "cached",
-    "filescan", "timeliner", "wndscan",
+    "filescan", "timeliner", "wndscan", "masquerade", "ghosting", "hollowing", "threads", "etwpatch", "svcdiff",
+    "drivermodule", "amcache", "owners",
 ];
 
 /// Read the stored plugin output again with the current parsers. Volatility

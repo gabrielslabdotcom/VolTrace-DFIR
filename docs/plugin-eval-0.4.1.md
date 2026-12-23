@@ -37,9 +37,9 @@ Four processes are flagged: Defender, OneDrive, Windows Security and one hidden 
 | suspicious_threads | 0 | 322 s | |
 | etwpatch | 0 | 446 s | |
 | svcdiff | 0 | 25 s | |
-| pebmasquerade | 160 | 3 s | One row for each process. All 4 rows marked spoofed differ only in upper and lower case, so VolTrace must compare the names itself |
+| pebmasquerade | 160 | 3 s | One row for each process. The "spoofed" columns compare text lengths only, and 2.28 has the two swapped. All 4 marked rows were normal, so VolTrace must compare the paths itself |
 | drivermodule | 1 | 27 s | A normal Windows driver, which the plugin itself marks as a known exception |
-| amcache | 663 | 60 s | |
+| amcache | 777 | 60 s | 663 at the top level and 114 nested below them |
 | getsids | 2,182 | 6 s | |
 | filescan | 7,129 | 61 s | |
 | windows | | | The short name is ambiguous in 2.28. Use `windows.windows.Windows` |

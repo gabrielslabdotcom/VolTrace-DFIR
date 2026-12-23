@@ -341,8 +341,17 @@ pub fn build_trace_graph_from_snapshot(snap: &Snapshot, generated_by: &str) -> T
             }
         }
     }
+    let mut inventory = (0, 0);
     for (index, row) in snap.persistence.iter().enumerate() {
         let Some(id) = row.observation_id.as_deref() else { continue };
+        if row.kind == "amcache" {
+            inventory.1 += 1;
+            let path = row.path.as_deref().unwrap_or("");
+            if !program_in_user_folder(path) && !running.contains_key(&rules::normalize_path(path)) {
+                continue;
+            }
+            inventory.0 += 1;
+        }
         let autostart = matches!(row.kind.as_str(), "service" | "task" | "run");
         let score = match row.kind.as_str() {
             "run" | "task" => 12,
@@ -398,6 +407,48 @@ pub fn build_trace_graph_from_snapshot(snap: &Snapshot, generated_by: &str) -> T
                 "candidate",
                 Some(format!("same program path: {program}")),
             ));
+        }
+    }
+
+    if inventory.1 > 0 {
+        notes.push(format!(
+            "Amcache: {} of {} entries are shown. Trace includes running programs, and programs in user-writable folders. Program history lists all of them.",
+            inventory.0, inventory.1
+        ));
+    }
+
+    let detections: Vec<_> =
+        snap.detections.iter().enumerate().filter(|(_, row)| row.flags.iter().any(notable)).collect();
+    if detections.len() > NODE_LIMIT {
+        notes.push(format!(
+            "Tampering: {NODE_LIMIT} of {} flagged rows are shown. The Tampering view lists all of them.",
+            detections.len()
+        ));
+    }
+    for (index, row) in detections.into_iter().take(NODE_LIMIT) {
+        let Some(id) = row.observation_id.as_deref() else { continue };
+        let Some(flag) = row.flags.first() else { continue };
+        nodes.push(TraceNode {
+            pid: row.pid,
+            score: flag.weight,
+            badges: vec![flag.label.clone()],
+            detail: squeeze(&format!("{} {}", flag.reason, row.detail.as_deref().unwrap_or(""))),
+            source_plugin: plugin(&row.kind, &row.kind),
+            source_job_kind: Some(row.kind.clone()),
+            ..node(
+                id,
+                "detection",
+                squeeze(&format!(
+                    "{} {} {}",
+                    sentence(&flag.label),
+                    row.name.as_deref().unwrap_or(""),
+                    row.address.as_deref().unwrap_or("")
+                )),
+                format!("det:{}:{index}", row.kind),
+            )
+        });
+        if let Some(link) = &row.link {
+            edges.push(link_edge("tampered", id, &link.id, flag.weight, link));
         }
     }
 
@@ -522,6 +573,12 @@ fn program_in_user_folder(name: &str) -> bool {
             .any(|folder| path.contains(folder))
 }
 
+/// "HIDDEN DRIVER" to "Hidden driver".
+fn sentence(label: &str) -> String {
+    let lower = label.to_ascii_lowercase();
+    lower.get(..1).map(str::to_ascii_uppercase).unwrap_or_default() + lower.get(1..).unwrap_or("")
+}
+
 fn squeeze(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -608,6 +665,12 @@ pub fn detect_gaps(snap: &Snapshot) -> Vec<GapHint> {
         ("tasks", "no_tasks", "Scheduled tasks", "persistence"),
         ("runkeys", "no_run_keys", "Run keys", "persistence"),
         ("consoles", "no_consoles", "Console text", "consoles"),
+        ("hollowing", "no_hollowing", "Replaced programs", "tampering"),
+        ("threads", "no_threads", "Suspicious threads", "threads"),
+        ("etwpatch", "no_etwpatch", "Tampered logging", "logging"),
+        ("svcdiff", "no_svcdiff", "Hidden services", "hidden"),
+        ("drivermodule", "no_drivermodule", "Hidden drivers", "hidden"),
+        ("amcache", "no_amcache", "Amcache", "amcache"),
     ];
     let mut gaps = Vec::new();
     for (key, id, label, suggest) in WANTED {
@@ -811,7 +874,7 @@ pub fn render_deterministic_report(
     ));
     out.push_str("## Methodology\n\n");
     out.push_str("Deterministic Memory Trace graph over Volatility artifacts stored in the case database. ");
-    out.push_str("Scores and badges are rule-based (hidden processes, unusual paths, injections, loader anomalies, network).\n\n");
+    out.push_str("Scores and badges are rule-based (hidden processes, unusual paths, injections, loader anomalies, tampering, network).\n\n");
     out.push_str(&format!(
         "Plugins with succeeded jobs: {}\n\n",
         if brief.jobs_run.is_empty() {

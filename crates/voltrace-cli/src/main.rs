@@ -33,7 +33,8 @@ fn main() -> ExitCode {
         "pslist" | "netscan" | "malfind" | "extended" | "cmdline" | "modules" | "dlls" | "dlllist"
         | "persistence" | "consoles" | "fill" | "clipboard" | "sam" | "hashdump" | "lsa"
         | "lsadump" | "cached" | "cachedump" | "suggest" | "connscan" | "filescan" | "timeliner"
-        | "wndscan" | "shellbags" | "ldrmodules" | "loader" => {
+        | "wndscan" | "shellbags" | "ldrmodules" | "loader" | "tampering" | "threads" | "logging" | "hidden" | "amcache"
+        | "owners" => {
             let dir = expect_arg(&mut args, "case directory");
             let kind = JobKind::parse(&command).ok_or_else(|| format!("unknown analysis {command}"));
             kind.and_then(|kind| run_job(Path::new(&dir), kind).map_err(|error| error.to_string()))
@@ -76,7 +77,7 @@ fn main() -> ExitCode {
             cmd_narrative(Path::new(&dir), use_cloud)
         }
         _ => Err(
-            "usage: voltrace-cli <create|ingest-local [--replace]|pslist|netscan|malfind|extended|cmdline|modules|dlls|persistence|consoles|fill|clipboard|sam|lsa|cached|suggest|connscan|filescan|timeliner|wndscan|shellbags|ldrmodules|vadinfo|reprocess|status|summary|trace|brief|export-report|verify|narrative [--cloud]|--version> ..."
+            "usage: voltrace-cli <create|ingest-local [--replace]|pslist|netscan|malfind|extended|cmdline|modules|dlls|persistence|consoles|fill|clipboard|sam|lsa|cached|suggest|connscan|filescan|timeliner|wndscan|shellbags|ldrmodules|tampering|threads|logging|hidden|amcache|owners|vadinfo|reprocess|status|summary|trace|brief|export-report|verify|narrative [--cloud]|--version> ..."
                 .into(),
         ),
     };
@@ -222,6 +223,7 @@ fn summary(dir: &Path) -> Result<(), String> {
     println!("connections {}", snap.connections.len());
     println!("findings {}", snap.findings.len());
     println!("ldr_modules {}", snap.ldr_modules.len());
+    println!("detections {}", snap.detections.len());
     println!("command_lines {}", snap.command_lines.len());
     println!("modules {}", snap.modules.len());
     println!(

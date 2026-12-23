@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.5.0 — Signs of tampering
+
+### Added
+
+- **Tampering**: replaced programs (`hollowprocesses`), deleted program files (`processghosting`), disguised programs (`pebmasquerade`), suspicious threads (`suspicious_threads`), changed event logging (`etwpatch`), hidden services (`svcdiff`) and hidden drivers (`drivermodule`). Flags appear on the process and in Trace, each with its reason
+- **Amcache** in Program history, with SHA-1. The hash also shows on processes and autostart entries at the same path, unless Amcache has several hashes for it
+- **Runs as**: the account and integrity level of each process (`getsids`)
+- **Partial** in the sidebar when only some of a view's checks have run, instead of **None**
+- `detections.csv` and `process_owners.csv` in the export, and a SHA-1 column in `persistence.csv`
+- A clear message when the chosen Volatility 3 does not have a plugin
+
+### Volatility 2.28 problems that VolTrace works around
+
+- `pebmasquerade` swaps its two "spoofed" columns, and they only compare text lengths. VolTrace compares the two program paths instead
+- `amcache` removes leading zeros from SHA-1 values. VolTrace puts them back
+- `suspicious_threads` prints an unfilled placeholder in one message. VolTrace removes it
+
+### Changed
+
+- Cases use schema v5. A backup is made first, and earlier versions cannot open a migrated case
+- Trace built with the older rules is marked out of date
+
 ## 0.4.1 — Stop, and say when a plugin cannot work
 
 ### Added

@@ -91,7 +91,7 @@ function coverage(set: Record<string, Partial<Coverage>>): Coverage[] {
 function emptyCase(): Snapshot {
   return {
     dir: "/cases/new-case.voltrace", image: null, jobs: [], processes: [], connections: [], findings: [], commandLines: [], modules: [], timeline: [],
-    persistence: [], consoleText: [], clipboard: [], accounts: [], files: [], windows: [], ldrModules: [], hiddenScan: null, vol2Profile: null,
+    persistence: [], consoleText: [], clipboard: [], accounts: [], files: [], windows: [], ldrModules: [], detections: [], hiddenScan: null, vol2Profile: null,
     coverage: coverage({}), vadPids: [],
   };
 }
@@ -101,7 +101,8 @@ function fullCase(files: number): Snapshot {
     pid, ppid: parent, name, offset: hex(0xe000 + pid * 64), threads: 4, handles: null, session: 1, wow64: false,
     createTime: `2024-03-01T08:${String(minute).padStart(2, "0")}:00Z`, exitTime: null, source: "volatility3", rawJson: null, hidden: false,
     observationId: `obs:p${pid}`, rowId: pid, flags: [], score: 0, commandLine: `C:\\Windows\\System32\\${name}`, exePath: `C:\\Windows\\System32\\${name}`,
-    parentId: parent ? `obs:p${parent}` : null, ...extra,
+    parentId: parent ? `obs:p${parent}` : null, amcacheSha1: null,
+    owner: pid < 2000 ? { sid: "S-1-5-18", name: "Local System", integrity: "System" } : { sid: "S-1-5-21-1004336348-1177238915-682003330-1001", name: "finance", integrity: "Medium" }, ...extra,
   });
   const processes = [
     process(4, "System", null, 0, { commandLine: null, exePath: null }),
@@ -113,8 +114,9 @@ function fullCase(files: number): Snapshot {
       flags: [flag("NETWORK", "info", 0, "Connected to a public address")], commandLine: "powershell.exe -nop -w hidden -enc SQBFAFgAIAAoAE4AZQB3AC0ATwBiAGoAZQBjAHQAKQA=",
     }),
     process(4120, "svchost.exe", 3988, 26, {
-      score: 65, exePath: "C:\\Users\\Public\\svchost.exe", commandLine: "\"C:\\Users\\Public\\svchost.exe\" --silent",
+      score: 100, amcacheSha1: "0a4d55a8d778e5022fab701977c5d840bbc486d0", exePath: "C:\\Users\\Public\\svchost.exe", commandLine: "\"C:\\Users\\Public\\svchost.exe\" --silent",
       flags: [
+        flag("REPLACED", "high", 35, "The process points to a different main program than the one Windows started, as when it was replaced"),
         flag("UNEXPECTED LOCATION", "high", 30, "svchost.exe normally runs from C:\\Windows\\System32, but this one ran from C:\\Users\\Public\\svchost.exe"),
         flag("INJECTION", "medium", 20, "Private memory that is both writable and executable. .NET, browsers and security tools do this too"),
         flag("UNUSUAL PATH", "medium", 15, "The program ran from a temporary or shared folder: C:\\Users\\Public\\svchost.exe"), flag("NETWORK", "info", 0, "Connected to a public address"),
@@ -142,9 +144,15 @@ function fullCase(files: number): Snapshot {
       { pid: 4120, process: "svchost.exe", base: "0x7ff810000000", inLoad: false, inInit: false, inMem: false, mappedPath: "\\Users\\Public\\hook.dll", observationId: "obs:l1", rowId: 1, link: direct("obs:p4120"), flags: [flag("LOADER", "medium", 15, "Mapped in memory but missing from all three module lists, as an unlinked DLL would be")], ...evidence },
       { pid: 4120, process: "svchost.exe", base: "0x7ff8a0000000", inLoad: true, inInit: true, inMem: true, mappedPath: "\\Windows\\System32\\ntdll.dll", observationId: "obs:l2", rowId: 2, link: direct("obs:p4120"), flags: [], ...evidence },
     ],
+    detections: [
+      { kind: "hollowing", finding: "base", pid: 4120, name: "svchost.exe", address: null, path: null, detail: "The ImageBaseAddress reported from the PEB (0x400000) does not match the process SectionBaseAddress (0x7ff6a0000000)", observationId: "obs:d1", rowId: 1, link: direct("obs:p4120"), flags: [flag("REPLACED", "high", 35, "The process points to a different main program than the one Windows started, as when it was replaced")], ...evidence },
+      { kind: "threads", finding: "no_file", pid: 4120, name: "svchost.exe", address: "0x10000", path: null, detail: "Thread 4188 · This thread started execution in the VAD starting at base address (0x10000), which is not backed by a file", observationId: "obs:d2", rowId: 2, link: direct("obs:p4120"), flags: [flag("THREAD", "medium", 20, "A thread started in memory with no file behind it, as injected code does. Some script engines do this too")], ...evidence },
+      { kind: "drivermodule", finding: "known", pid: null, name: "RAW", address: "0xe00812345678", path: null, detail: "\\FileSystem\\RAW · Volatility knows this driver to be normal", observationId: "obs:d3", rowId: 3, link: null, flags: [], ...evidence },
+    ],
     persistence: [
-      { kind: "run", name: "Updater", detail: "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", path: "C:\\Users\\Public\\svchost.exe", pid: null, at: "2024-03-01T08:28:00Z", atMeaning: "key last written", observationId: "obs:r1", rowId: 1, link: { id: "obs:p4120", confidence: "candidate", note: "Matched by path only." }, ...evidence },
-      { kind: "service", name: "Dnscache", detail: "SERVICE_RUNNING, SERVICE_AUTO_START", path: "C:\\Windows\\System32\\svchost.exe", pid: 836, at: null, atMeaning: null, observationId: "obs:r2", rowId: 2, link: direct("obs:p836"), ...evidence },
+      { kind: "amcache", name: "svchost.exe", detail: "File", path: "c:\\users\\public\\svchost.exe", pid: null, at: "2024-03-01T08:26:10Z", atMeaning: "Amcache entry written", sha1: "0a4d55a8d778e5022fab701977c5d840bbc486d0", amcacheSha1: null, observationId: "obs:r3", rowId: 3, link: null, ...evidence },
+      { kind: "run", name: "Updater", detail: "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", path: "C:\\Users\\Public\\svchost.exe", pid: null, at: "2024-03-01T08:28:00Z", atMeaning: "key last written", sha1: null, amcacheSha1: "0a4d55a8d778e5022fab701977c5d840bbc486d0", observationId: "obs:r1", rowId: 1, link: { id: "obs:p4120", confidence: "candidate", note: "Matched by path only." }, ...evidence },
+      { kind: "service", name: "Dnscache", detail: "SERVICE_RUNNING, SERVICE_AUTO_START", path: "C:\\Windows\\System32\\svchost.exe", pid: 836, at: null, atMeaning: null, sha1: null, amcacheSha1: null, observationId: "obs:r2", rowId: 2, link: direct("obs:p836"), ...evidence },
     ],
     consoleText: [{ pid: 3988, process: "powershell.exe", kind: "console", text: "PS C:\\Users\\finance> whoami\nfinance-laptop\\finance\nPS C:\\Users\\finance> net user /domain", source: "volatility3", observationId: "obs:t1", link: direct("obs:p3988") }],
     files: Array.from({ length: files }, (_, at) => ({ name: `\\Device\\HarddiskVolume3\\Windows\\System32\\file${at}.dll`, offset: hex(0xbf000000 + ((at * 7919) % files) * 416), source: "volatility2", observationId: `obs:file${at}` })),
@@ -155,7 +163,7 @@ function fullCase(files: number): Snapshot {
     coverage: coverage({
       processes: { status: "found", count: processes.length - 1, plugin: "windows.pslist" }, psxview: { status: "found", count: 1 }, cmdline: { status: "found", count: processes.length - 2 },
       network: { status: "found", count: 3 }, injections: { status: "found", count: 1 }, ldrmodules: { status: "found", count: 2 }, services: { status: "found", count: 1 }, runkeys: { status: "found", count: 1 },
-      tasks: { status: "failed" }, userassist: { status: "empty" }, shimcache: { status: "empty", outdated: true }, consoles: { status: "stopped", count: 1, earlierRows: true }, modules: { status: "unsupported", count: 0 }, filescan: { status: "found", count: files },
+      tasks: { status: "failed" }, hollowing: { status: "found", count: 1 }, masquerade: { status: "empty" }, ghosting: { status: "empty" }, threads: { status: "found", count: 1 }, svcdiff: { status: "unsupported" }, drivermodule: { status: "found", count: 1 }, amcache: { status: "found", count: 1 }, owners: { status: "found", count: processes.length - 1 }, userassist: { status: "empty" }, shimcache: { status: "empty", outdated: true }, consoles: { status: "stopped", count: 1, earlierRows: true }, modules: { status: "unsupported", count: 0 }, filescan: { status: "found", count: files },
     }),
     vadPids: [4120],
   };

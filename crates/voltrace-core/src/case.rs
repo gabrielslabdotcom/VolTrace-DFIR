@@ -105,6 +105,12 @@ pub struct ProcessRow {
     /// Observation id of the parent that was alive when this process started.
     #[serde(default)]
     pub parent_id: Option<String>,
+    /// The account the process runs as.
+    #[serde(default)]
+    pub owner: Option<OwnerRow>,
+    /// Amcache's hash for a file at the same path. It may be another version.
+    #[serde(default)]
+    pub amcache_sha1: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -247,6 +253,12 @@ pub struct PersistenceRow {
     /// What `at` measures, for example "key last written".
     #[serde(default)]
     pub at_meaning: Option<String>,
+    /// Stored for Amcache rows only.
+    #[serde(default)]
+    pub sha1: Option<String>,
+    /// Amcache's hash for a file at the same path. It may be another version.
+    #[serde(default)]
+    pub amcache_sha1: Option<String>,
     /// Stable observation id, computed for snapshots.
     #[serde(default)]
     pub observation_id: Option<String>,
@@ -342,6 +354,48 @@ pub struct LdrModuleRow {
     pub flags: Vec<Flag>,
 }
 
+/// A sign of tampering reported by one of the detection plugins.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetectionRow {
+    /// The dataset key, such as "hollowing".
+    pub kind: String,
+    /// What was seen, as a short code that the rules judge.
+    pub finding: String,
+    pub pid: Option<i64>,
+    /// Name of the process, service or driver.
+    pub name: Option<String>,
+    pub address: Option<String>,
+    pub path: Option<String>,
+    pub detail: Option<String>,
+    pub source: Option<String>,
+    pub raw_json: Option<String>,
+    /// Stable observation id, computed for snapshots.
+    #[serde(default)]
+    pub observation_id: Option<String>,
+    /// SQLite rowid, used to fetch the original plugin row on demand.
+    #[serde(default)]
+    pub row_id: Option<i64>,
+    /// Process this row belongs to, resolved by PID, time and name.
+    #[serde(default)]
+    pub link: Option<ProcessLink>,
+    #[serde(default)]
+    pub flags: Vec<Flag>,
+}
+
+/// The account a process runs as, from its access token.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnerRow {
+    pub pid: Option<i64>,
+    pub process: Option<String>,
+    pub sid: String,
+    pub name: Option<String>,
+    /// Low, Medium, High or System. How much Windows lets the process do.
+    pub integrity: Option<String>,
+    pub source: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VadRow {
@@ -383,6 +437,10 @@ pub struct Snapshot {
     pub files: Vec<FileRow>,
     pub windows: Vec<WindowRow>,
     pub ldr_modules: Vec<LdrModuleRow>,
+    #[serde(default)]
+    pub detections: Vec<DetectionRow>,
+    #[serde(default, skip_serializing)]
+    pub owners: Vec<OwnerRow>,
     pub hidden_scan: Option<String>,
     pub vol2_profile: Option<String>,
     #[serde(default)]
@@ -1142,6 +1200,8 @@ impl Case {
             files: self.list_files()?,
             windows: self.list_windows()?,
             ldr_modules: self.list_ldr_modules()?,
+            detections: self.list_detections()?,
+            owners: self.list_owners()?,
             hidden_scan: self.meta("hidden_scan")?,
             vol2_profile: self.meta("vol2_profile")?,
             datasets: self.list_datasets()?,
@@ -1171,6 +1231,78 @@ impl Case {
                 raw_json: row.get(8)?,
                 row_id: row.get(9)?,
                 ..LdrModuleRow::default()
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(CaseError::from)
+    }
+
+    pub fn replace_detections(&self, kind: &str, rows: &[DetectionRow]) -> Result<(), CaseError> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM detections WHERE kind = ?1", [kind])?;
+        for row in rows {
+            tx.execute(
+                "INSERT INTO detections(kind, finding, pid, name, address, path, detail, source, raw_json)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    kind, row.finding, row.pid, row.name, row.address, row.path, row.detail, row.source, row.raw_json
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_detections(&self) -> Result<Vec<DetectionRow>, CaseError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT kind, finding, pid, name, address, path, detail, source, raw_json, rowid
+             FROM detections ORDER BY kind, rowid",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(DetectionRow {
+                kind: row.get(0)?,
+                finding: row.get(1)?,
+                pid: row.get(2)?,
+                name: row.get(3)?,
+                address: row.get(4)?,
+                path: row.get(5)?,
+                detail: row.get(6)?,
+                source: row.get(7)?,
+                raw_json: row.get(8)?,
+                row_id: row.get(9)?,
+                ..DetectionRow::default()
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(CaseError::from)
+    }
+
+    pub fn replace_owners(&self, rows: &[OwnerRow]) -> Result<(), CaseError> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM process_owners", [])?;
+        for row in rows {
+            tx.execute(
+                "INSERT INTO process_owners(pid, process, sid, name, integrity, source) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                params![row.pid, row.process, row.sid, row.name, row.integrity, row.source],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_owners(&self) -> Result<Vec<OwnerRow>, CaseError> {
+        let conn = self.conn()?;
+        let mut stmt =
+            conn.prepare("SELECT pid, process, sid, name, integrity, source FROM process_owners ORDER BY rowid")?;
+        let rows = stmt.query_map([], |row| {
+            Ok(OwnerRow {
+                pid: row.get(0)?,
+                process: row.get(1)?,
+                sid: row.get(2)?,
+                name: row.get(3)?,
+                integrity: row.get(4)?,
+                source: row.get(5)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(CaseError::from)
@@ -1234,8 +1366,8 @@ impl Case {
         tx.execute("DELETE FROM persistence WHERE kind = ?1", [kind])?;
         for row in rows {
             tx.execute(
-                "INSERT INTO persistence(kind, name, detail, path, pid, at, source, raw_json, at_meaning)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                "INSERT INTO persistence(kind, name, detail, path, pid, at, source, raw_json, at_meaning, sha1)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     kind,
                     row.name,
@@ -1245,7 +1377,8 @@ impl Case {
                     row.at,
                     row.source,
                     row.raw_json,
-                    row.at_meaning
+                    row.at_meaning,
+                    row.sha1
                 ],
             )?;
         }
@@ -1256,7 +1389,7 @@ impl Case {
     pub fn list_persistence(&self) -> Result<Vec<PersistenceRow>, CaseError> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
-            "SELECT kind, name, detail, path, pid, at, source, raw_json, at_meaning, rowid FROM persistence ORDER BY kind, name, rowid",
+            "SELECT kind, name, detail, path, pid, at, source, raw_json, at_meaning, rowid, sha1 FROM persistence ORDER BY kind, name, rowid",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(PersistenceRow {
@@ -1270,6 +1403,7 @@ impl Case {
                 raw_json: row.get(7)?,
                 at_meaning: row.get(8)?,
                 row_id: row.get(9)?,
+                sha1: row.get(10)?,
                 ..PersistenceRow::default()
             })
         })?;
@@ -1705,7 +1839,7 @@ impl Case {
         )?;
         write_csv(
             &dest_dir.join("persistence.csv"),
-            "kind,name,detail,path,pid,at,at_meaning,source",
+            "kind,name,detail,path,pid,at,at_meaning,source,sha1",
             self.list_persistence()?.iter().map(|row| {
                 vec![
                     csv_cell(&row.kind),
@@ -1715,6 +1849,37 @@ impl Case {
                     opt_num(row.pid),
                     csv_cell(row.at.as_deref().unwrap_or("")),
                     csv_cell(row.at_meaning.as_deref().unwrap_or("")),
+                    csv_cell(row.source.as_deref().unwrap_or("")),
+                    csv_cell(row.sha1.as_deref().unwrap_or("")),
+                ]
+            }),
+        )?;
+        write_csv(
+            &dest_dir.join("detections.csv"),
+            "kind,finding,pid,name,address,path,detail,source",
+            self.list_detections()?.iter().map(|row| {
+                vec![
+                    csv_cell(&row.kind),
+                    csv_cell(&row.finding),
+                    opt_num(row.pid),
+                    csv_cell(row.name.as_deref().unwrap_or("")),
+                    csv_cell(row.address.as_deref().unwrap_or("")),
+                    csv_cell(row.path.as_deref().unwrap_or("")),
+                    csv_cell(row.detail.as_deref().unwrap_or("")),
+                    csv_cell(row.source.as_deref().unwrap_or("")),
+                ]
+            }),
+        )?;
+        write_csv(
+            &dest_dir.join("process_owners.csv"),
+            "pid,process,sid,name,integrity,source",
+            self.list_owners()?.iter().map(|row| {
+                vec![
+                    opt_num(row.pid),
+                    csv_cell(row.process.as_deref().unwrap_or("")),
+                    csv_cell(&row.sid),
+                    csv_cell(row.name.as_deref().unwrap_or("")),
+                    csv_cell(row.integrity.as_deref().unwrap_or("")),
                     csv_cell(row.source.as_deref().unwrap_or("")),
                 ]
             }),
