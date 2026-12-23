@@ -27,7 +27,7 @@ export function Welcome({ onOpen, needsVolatility, volatility, onChanged }: {
   return (
     <div className="welcome">
       <main>
-        <h1>VolTrace</h1>
+        <h1><img src="/logo.png" alt="" width={56} height={56} />VolTrace</h1>
         <p>Examine a Windows memory image and trace each finding back to the plugin output it came from.</p>
         <form onSubmit={create}>
           <label>New case<input value={name} placeholder="Case name" onChange={(event) => setName(event.target.value)} /></label>

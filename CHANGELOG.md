@@ -8,6 +8,7 @@
 - The first screen finds copies of Volatility 3 on the computer, or shows how to get one. A copy is never started before you choose it
 - A note when the chosen Volatility 3 is not the tested version (2.28.2)
 - The Volatility Software License 1.0 as a second license, beside MIT
+- A new logo and app icon
 
 ### Changed
 

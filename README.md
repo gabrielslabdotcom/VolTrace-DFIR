@@ -371,7 +371,7 @@ The tests use a small stand-in for Volatility, so they need no memory image. The
 | `crates/voltrace-cli` | Command-line case runner |
 | `src-tauri` | Tauri desktop shell and IPC commands |
 | `ui` | React frontend |
-| `scripts` | Version check and license list for the installers |
+| `scripts` | Version check and license list for the installers, and the app icons |
 | `docs` | Case schema notes, plugin evaluation notes, and screenshots |
 
 ## CLI reference
