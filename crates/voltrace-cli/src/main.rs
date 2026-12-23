@@ -3,7 +3,7 @@ use std::process::ExitCode;
 
 use voltrace_bridge::{check_volatility, ingest_local, reprocess, run_job, run_job_with_pid, JobKind};
 use voltrace_core::{
-    app_version, build_and_persist, export_trace_bundle, generate_narrative, load_case_brief,
+    adopt_shared_settings, app_version, build_and_persist, export_trace_bundle, generate_narrative, load_case_brief,
     load_trace_graph, verify_export_bundle, Case, GenerateNarrativeRequest,
 };
 
@@ -14,9 +14,15 @@ fn main() -> ExitCode {
         println!("voltrace-cli {}", app_version());
         return ExitCode::SUCCESS;
     }
+    if let Err(error) = adopt_shared_settings() {
+        eprintln!("The settings of an earlier version could not be copied: {error}");
+    }
     let result = match command.as_str() {
         "check" => check_volatility().map_err(|error| error.to_string()).map(|check| {
             println!("{}", check.version);
+            if let Some(tested) = check.tested {
+                println!("VolTrace was tested with {tested}. Other versions usually work.");
+            }
             for feature in &check.features {
                 println!("{}: {}", feature.label, feature.note.as_deref().unwrap_or("available"));
             }

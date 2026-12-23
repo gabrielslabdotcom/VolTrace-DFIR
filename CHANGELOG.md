@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.7.0 — Installers
+
+### Added
+
+- Installers for Windows x64, Macs with Apple silicon, and Macs with Intel, built by GitHub with checksums and a record of where they were built. They are not signed
+- The first screen finds copies of Volatility 3 on the computer, or shows how to get one. A copy is never started before you choose it
+- A note when the chosen Volatility 3 is not the tested version (2.28.2)
+- The Volatility Software License 1.0 as a second license, beside MIT
+
+### Changed
+
+- Settings and symbols are kept per user, so no administrator is needed: `%LOCALAPPDATA%\VolTrace` on Windows, `~/Library/Application Support/VolTrace` on Mac
+- On a Mac, settings from the old shared folder are copied once, and its symbols are still used. On Windows they are not taken over, because any user of the PC can change that folder. Your earlier Volatility 3 is offered as a choice, and AI settings must be entered again
+- macOS 13.1 or later is required. The interface did not display properly on older versions
+
+### Fixed
+
+- On Windows, each plugin could open a console window
+
+
 ## 0.6.0 — Volatility 3 first
 
 ### Added

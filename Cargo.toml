@@ -8,10 +8,10 @@ members = [
 ]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 rust-version = "1.89"
-license = "MIT"
+license = "MIT OR LicenseRef-Volatility-1.0"
 authors = ["VolTrace"]
 
 [workspace.dependencies]

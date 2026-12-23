@@ -1,10 +1,11 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { api, type AiProviderConfig, type JobRecord, type Snapshot, type VolatilityCheck } from "../api";
+import { api, type AiProviderConfig, type JobRecord, type Snapshot } from "../api";
 import { Choice, Dialog } from "../components/ui";
 import { DATASETS, JOBS, VOL2_PROFILES, combinedStatus, jobLabel, vol2Blocked } from "../lib/catalog";
 import { ago, count, duration, message } from "../lib/format";
 import { leavesComputer } from "../views/Report";
+import { VolatilitySetup } from "./VolatilitySetup";
 
 const RESULT: Record<string, string> = {
   running: "Running", failed: "Failed last time", interrupted: "Interrupted", stopped: "Stopped", unsupported: "Not supported", partly: "Partly checked", outdated: "Read by an older version", empty: "None found", not_run: "Not run",
@@ -103,26 +104,6 @@ export function ActivityDialog({ jobs, running, onStop, onClose }: {
   );
 }
 
-/** Lists only what is missing, so a complete install takes one line. */
-function FeatureCheck({ executable }: { executable: string }) {
-  const [result, setResult] = useState<VolatilityCheck | string | null>(null);
-  useEffect(() => {
-    let current = true;
-    setResult(null);
-    api.checkVolatility().then((found) => current && setResult(found), (error) => current && setResult(message(error)));
-    return () => { current = false; };
-  }, [executable]);
-  if (result == null) return <p className="hint" role="status">Checking which features it has</p>;
-  if (typeof result === "string") return <p className="caution" role="status">{result}</p>;
-  const missing = result.features.filter((feature) => !feature.available);
-  return (
-    <div className="features" role="status">
-      <p>{result.version}. {missing.length ? `${result.features.length - missing.length} of ${result.features.length} features available.` : "All features available."}</p>
-      {missing.length > 0 && <dl>{missing.map((feature) => <div key={feature.label}><dt>{feature.label}</dt><dd>{feature.note}</dd></div>)}</dl>}
-    </div>
-  );
-}
-
 export type Appearance = { theme: "system" | "light" | "dark"; density: "compact" | "comfortable" };
 
 /** Volatility 2 lists its guesses on a "Suggested Profile(s)" line. */
@@ -170,9 +151,7 @@ export function SettingsDialog({ dir, snap, volatility, volatility2, config, has
       </fieldset>
       <fieldset>
         <legend>Volatility 3</legend>
-        <p className="mono path">{volatility ?? "Not set"}</p>
-        <button type="button" onClick={() => choose(api.setVolatilityPath)}>Choose executable</button>
-        {volatility && <FeatureCheck executable={volatility} />}
+        <VolatilitySetup executable={volatility} onChanged={onChanged} />
       </fieldset>
       <fieldset>
         <legend>Volatility 2 (optional)</legend>

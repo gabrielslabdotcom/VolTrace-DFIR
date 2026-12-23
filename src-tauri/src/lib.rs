@@ -287,6 +287,11 @@ fn check_volatility() -> Result<VolatilityCheck, String> {
 }
 
 #[tauri::command(async)]
+fn find_volatility() -> Vec<String> {
+    voltrace_bridge::find_volatility()
+}
+
+#[tauri::command(async)]
 fn get_app_version() -> String {
     app_version().to_string()
 }
@@ -460,6 +465,10 @@ where
 }
 
 pub fn run() {
+    // Before anything reads the settings. They can be entered again if this fails.
+    if let Err(error) = voltrace_core::adopt_shared_settings() {
+        eprintln!("voltrace settings: {error}");
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
@@ -499,6 +508,7 @@ pub fn run() {
             set_volatility2_path,
             set_vol2_profile,
             check_volatility,
+            find_volatility,
             get_app_version,
             build_trace_graph,
             get_trace_graph,

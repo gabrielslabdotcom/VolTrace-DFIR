@@ -29,6 +29,8 @@ export default function App() {
   const [dir, setDir] = useState<string | null | undefined>(undefined);
   const [setup, setSetup] = useState<{ vol3: string | null; vol2: string | null; ai: AiProviderConfig | null; hasKey: boolean; version: string }>(
     { vol3: null, vol2: null, ai: null, hasKey: false, version: "" });
+  /** Stays true after a choice, so the result of its check can be read. */
+  const [firstSetup, setFirstSetup] = useState(false);
   const [dialog, setDialog] = useState<OpenDialog>(null);
 
   useEffect(() => {
@@ -44,13 +46,14 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    api.volatilityPath().then((path) => setFirstSetup(!path), () => {});
     loadSetup().catch(() => { /* The settings dialog shows what is missing. */ });
     api.launchCase().then(setDir, () => setDir(null));
   }, [loadSetup]);
 
   const shared = { setup, loadSetup, dialog, setDialog, appearance: { theme, density }, setAppearance: (next: Appearance) => { setTheme(next.theme); setDensity(next.density); } };
   if (dir === undefined) return null;
-  if (!dir) return <Welcome onOpen={setDir} />;
+  if (!dir) return <Welcome onOpen={setDir} needsVolatility={firstSetup} volatility={setup.vol3} onChanged={loadSetup} />;
   return <CaseWindow key={dir} dir={dir} onClose={() => { setDialog(null); setDir(null); }} {...shared} />;
 }
 

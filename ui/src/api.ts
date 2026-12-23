@@ -11,7 +11,7 @@ export type ProcessLink = { id: string; confidence: "direct" | "candidate"; note
 export type CoverageStatus = "not_run" | "running" | "found" | "empty" | "failed" | "interrupted" | "stopped" | "unsupported";
 
 /** What the chosen Volatility 3 can do. */
-export type VolatilityCheck = { version: string; features: { label: string; available: boolean; note: string | null }[] };
+export type VolatilityCheck = { version: string; /** The tested version, when this is a different one. */ tested: string | null; features: { label: string; available: boolean; note: string | null }[] };
 
 export type Coverage = {
   key: string;
@@ -591,6 +591,7 @@ export const api = {
   setVolatility2Path: (executable: string) => invoke<void>("set_volatility2_path", { executable }),
   setVol2Profile: (dir: string, profile: string) => invoke<void>("set_vol2_profile", { dir, profile }),
   checkVolatility: () => invoke<VolatilityCheck>("check_volatility"),
+  findVolatility: () => invoke<string[]>("find_volatility"),
   appVersion: () => invoke<string>("get_app_version"),
   buildTraceGraph: (dir: string) => invoke<TraceGraph>("build_trace_graph", { dir }),
   getTraceGraph: (dir: string) => invoke<TraceGraph | null>("get_trace_graph", { dir }),

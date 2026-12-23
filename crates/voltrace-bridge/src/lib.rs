@@ -1,7 +1,9 @@
+mod find;
 mod parse;
 mod run;
 mod stop;
 
+pub use find::find_volatility;
 pub use parse::{
     parse_banner, parse_command_lines, parse_connections, parse_console_text, parse_consoles_text,
     parse_dlls, parse_findings, parse_ldr_modules, parse_modules, parse_processes, parse_vads,

@@ -13,6 +13,7 @@ export function install() {
   let trace: CaseStatus["trace"] = { state: graph ? "stale" : "missing", newerRuns: 1, reason: graph ? "Plugins have run since Trace was built." : null };
   let revision = 1;
   let busyUntil = params.has("busy") ? Infinity : 0;
+  let volatility = params.has("empty") || params.has("welcome") ? null : "/tools/volatility3/vol";
   let lastError: string | null = null;
   let threads: Record<string, unknown>[] = [];
   const job = (kind: string) => {
@@ -31,9 +32,11 @@ export function install() {
       case "launch_case": return params.has("welcome") ? null : snap.dir;
       case "cases_dir": return "/cases";
       case "create_case": return `/cases/${args.name}.voltrace`;
-      case "volatility_path": return params.has("empty") ? null : "/tools/volatility3/vol";
+      case "volatility_path": return volatility;
+      case "set_volatility_path": volatility = args.executable; return null;
+      case "find_volatility": return params.has("found") ? ["/usr/local/bin/vol", "/Users/analyst/.local/bin/vol"] : [];
       case "volatility2_path": case "get_latest_narrative": return null;
-      case "check_volatility": return { version: "Volatility 3 2.28.2", features: [
+      case "check_volatility": return { version: "Volatility 3 2.28.2", tested: params.has("other") ? "Volatility 3 2.28.2" : null, features: [
         { label: "Processes", available: true, note: null },
         { label: "Account hashes and secrets", available: false, note: "Needs pycryptodome" },
         { label: "File system events in the timeline", available: false, note: "Needs yara-python" },
