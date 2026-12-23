@@ -1,10 +1,10 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use voltrace_bridge::{ingest_local, run_job, run_job_with_pid, JobKind};
+use voltrace_bridge::{ingest_local, reprocess, run_job, run_job_with_pid, JobKind};
 use voltrace_core::{
     app_version, build_and_persist, export_trace_bundle, generate_narrative, load_case_brief,
-    load_trace_graph, Case, GenerateNarrativeRequest,
+    load_trace_graph, verify_export_bundle, Case, GenerateNarrativeRequest,
 };
 
 fn main() -> ExitCode {
@@ -24,37 +24,19 @@ fn main() -> ExitCode {
         "ingest-local" => {
             let dir = expect_arg(&mut args, "case directory");
             let dump = expect_arg(&mut args, "dump path");
-            ingest_local(Path::new(&dir), Path::new(&dump)).map_err(|error| error.to_string())
+            let replace = args.any(|arg| arg == "--replace");
+            ingest_local(Path::new(&dir), Path::new(&dump), replace).map_err(|error| {
+                let hint = if error.to_string().contains("different image") { " Add --replace to continue." } else { "" };
+                format!("{error}{hint}")
+            })
         }
         "pslist" | "netscan" | "malfind" | "extended" | "cmdline" | "modules" | "dlls" | "dlllist"
         | "persistence" | "consoles" | "fill" | "clipboard" | "sam" | "hashdump" | "lsa"
         | "lsadump" | "cached" | "cachedump" | "suggest" | "connscan" | "filescan" | "timeliner"
         | "wndscan" | "shellbags" | "ldrmodules" | "loader" => {
             let dir = expect_arg(&mut args, "case directory");
-            let kind = match command.as_str() {
-                "pslist" => JobKind::Processes,
-                "netscan" => JobKind::Network,
-                "malfind" => JobKind::Injections,
-                "cmdline" => JobKind::CommandLine,
-                "modules" => JobKind::Modules,
-                "dlls" => JobKind::Dlls,
-                "persistence" => JobKind::Persistence,
-                "consoles" => JobKind::Consoles,
-                "fill" => JobKind::FillIn,
-                "clipboard" => JobKind::Clipboard,
-                "sam" | "hashdump" => JobKind::Sam,
-                "lsa" | "lsadump" => JobKind::Lsa,
-                "cached" | "cachedump" => JobKind::Cached,
-                "suggest" => JobKind::SuggestProfile,
-                "connscan" => JobKind::Connscan,
-                "filescan" => JobKind::Filescan,
-                "timeliner" => JobKind::Timeliner,
-                "wndscan" => JobKind::Wndscan,
-                "shellbags" => JobKind::Shellbags,
-                "ldrmodules" | "loader" => JobKind::LdrModules,
-                _ => JobKind::Extended,
-            };
-            run_job(Path::new(&dir), kind).map_err(|error| error.to_string())
+            let kind = JobKind::parse(&command).ok_or_else(|| format!("unknown analysis {command}"));
+            kind.and_then(|kind| run_job(Path::new(&dir), kind).map_err(|error| error.to_string()))
         }
         "vadinfo" => {
             let dir = expect_arg(&mut args, "case directory");
@@ -63,6 +45,18 @@ fn main() -> ExitCode {
                     .map_err(|error| error.to_string()),
                 Err(_) => Err("pid must be a number".into()),
             }
+        }
+        "reprocess" => {
+            let dir = expect_arg(&mut args, "case directory");
+            reprocess(Path::new(&dir)).map_err(|error| error.to_string())
+        }
+        "status" => {
+            let dir = expect_arg(&mut args, "case directory");
+            status(Path::new(&dir))
+        }
+        "verify" => {
+            let dir = expect_arg(&mut args, "case directory");
+            verify(Path::new(&dir))
         }
         "summary" => {
             let dir = expect_arg(&mut args, "case directory");
@@ -82,7 +76,7 @@ fn main() -> ExitCode {
             cmd_narrative(Path::new(&dir), use_cloud)
         }
         _ => Err(
-            "usage: voltrace-cli <create|ingest-local|pslist|netscan|malfind|extended|cmdline|modules|dlls|persistence|consoles|fill|clipboard|sam|lsa|cached|suggest|connscan|filescan|timeliner|wndscan|shellbags|ldrmodules|vadinfo|summary|trace|brief|export-report|narrative|--version> ..."
+            "usage: voltrace-cli <create|ingest-local [--replace]|pslist|netscan|malfind|extended|cmdline|modules|dlls|persistence|consoles|fill|clipboard|sam|lsa|cached|suggest|connscan|filescan|timeliner|wndscan|shellbags|ldrmodules|vadinfo|reprocess|status|summary|trace|brief|export-report|verify|narrative [--cloud]|--version> ..."
                 .into(),
         ),
     };
@@ -128,7 +122,7 @@ fn cmd_trace(dir: &Path) -> Result<(), String> {
 
 fn cmd_export_report(dir: &Path) -> Result<(), String> {
     let case = Case::open(dir).map_err(|error| error.to_string())?;
-    let _ = build_and_persist(&case);
+    build_and_persist(&case).map_err(|error| error.to_string())?;
     let dest = dir.join("export");
     export_trace_bundle(&case, &dest).map_err(|error| error.to_string())?;
     println!("{}", dest.display());
@@ -137,13 +131,14 @@ fn cmd_export_report(dir: &Path) -> Result<(), String> {
 
 fn cmd_narrative(dir: &Path, use_cloud: bool) -> Result<(), String> {
     let case = Case::open(dir).map_err(|error| error.to_string())?;
-    let _ = build_and_persist(&case);
+    build_and_persist(&case).map_err(|error| error.to_string())?;
     let result = generate_narrative(
         &case,
         &GenerateNarrativeRequest {
             use_cloud,
             include_console_excerpts: false,
-            confirm_redaction: true,
+            // `--cloud` is the consent to send data out.
+            confirm_redaction: use_cloud,
             endpoint: if use_cloud {
                 Some("https://ollama.com/v1".into())
             } else {
@@ -163,6 +158,43 @@ fn cmd_narrative(dir: &Path, use_cloud: bool) -> Result<(), String> {
     println!("mode {}", result.narrative.provider_mode);
     println!("report {}", result.report_path);
     Ok(())
+}
+
+fn status(dir: &Path) -> Result<(), String> {
+    let case = Case::open(dir).map_err(|error| error.to_string())?;
+    let status = case.status().map_err(|error| error.to_string())?;
+    println!("busy {}", status.busy);
+    println!("trace {}", status.trace.state);
+    for item in case.coverage().map_err(|error| error.to_string())? {
+        println!(
+            "{} {} rows={}{}{}",
+            item.key,
+            item.status,
+            item.count,
+            if item.earlier_rows { " earlier-run" } else { "" },
+            if item.outdated { " outdated-parser" } else { "" }
+        );
+    }
+    Ok(())
+}
+
+fn verify(dir: &Path) -> Result<(), String> {
+    let result = verify_export_bundle(&dir.join("export")).map_err(|error| error.to_string())?;
+    for (label, files) in [
+        ("missing", &result.missing),
+        ("changed", &result.changed),
+        ("unexpected", &result.unexpected),
+    ] {
+        for file in files {
+            println!("{label} {file}");
+        }
+    }
+    if result.ok {
+        println!("verified");
+        Ok(())
+    } else {
+        Err("The export does not match its manifest.".into())
+    }
 }
 
 fn summary(dir: &Path) -> Result<(), String> {

@@ -131,8 +131,19 @@ pub fn capture_ssh(
 
 #[derive(Debug, Clone)]
 pub struct Captured {
+    /// Decoded output. Invalid bytes are replaced so one bad byte cannot hide
+    /// the rest of the output.
     pub stdout: String,
+    /// The exact bytes, for hashing and storage.
+    pub raw_stdout: Vec<u8>,
     pub stderr: String,
+}
+
+impl Captured {
+    /// True when some output bytes were not valid UTF-8.
+    pub fn replaced_bytes(&self) -> bool {
+        self.stdout.as_bytes() != self.raw_stdout
+    }
 }
 
 pub fn read_pipes(
@@ -192,15 +203,16 @@ pub fn read_pipes(
         }
     }
 
-    let stdout = stdout_handle.join().unwrap_or_default();
+    let raw_stdout = stdout_handle.join().unwrap_or_default();
+    let stdout = String::from_utf8_lossy(&raw_stdout).into_owned();
     let stderr = stderr_handle.join().unwrap_or(live);
-    Captured { stdout, stderr }
+    Captured { stdout, raw_stdout, stderr }
 }
 
-fn read_all(pipe: Option<impl Read>) -> String {
-    let mut buffer = String::new();
+fn read_all(pipe: Option<impl Read>) -> Vec<u8> {
+    let mut buffer = Vec::new();
     if let Some(mut pipe) = pipe {
-        let _ = pipe.read_to_string(&mut buffer);
+        let _ = pipe.read_to_end(&mut buffer);
     }
     buffer
 }
@@ -219,6 +231,16 @@ fn utf16_le(script: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_utf8_keeps_the_rest_of_the_output() {
+        let bytes: &[u8] = b"[{\"Name\":\"a\xffb\"}]";
+        let captured = read_pipes(Some(bytes), None::<&[u8]>, |_| {});
+        assert!(captured.stdout.starts_with("[{\"Name\":\"a"));
+        assert!(captured.stdout.ends_with("b\"}]"));
+        assert_eq!(captured.raw_stdout, bytes);
+        assert!(captured.replaced_bytes());
+    }
 
     #[test]
     fn quotes_powershell_literals() {

@@ -1,13 +1,19 @@
 mod ai;
+mod annotate;
 mod audit;
 mod case;
+mod coverage;
 mod evidence;
 mod export;
 mod image;
+mod link;
 mod migrate;
+mod paths;
 mod remote;
 mod resolve;
+mod rules;
 mod trace;
+mod when;
 
 pub use ai::{
     export_trace_bundle, generate_narrative, latest_ai_report_path, latest_narrative,
@@ -18,10 +24,11 @@ pub use ai::{
 };
 pub use audit::{AuditEvent, ThreadRevision};
 pub use case::{
-    AccountRow, Case, CaseError, ClipboardRow, CommandLineRow, ConnectionRow, ConsoleTextRow,
+    address, AccountRow, Case, CaseError, ClipboardRow, CommandLineRow, ConnectionRow, ConsoleTextRow,
     DllRow, FileRow, FindingRow, ImageRecord, JobRecord, LdrModuleRow, ModuleRow, PersistenceRow,
     ProcessRow, Snapshot, TimelineRow, VadRow, WindowRow,
 };
+pub use coverage::{CaseLock, CaseStatus, Coverage, DatasetRun, TraceState};
 pub use evidence::{
     assertion_id, make_observation_id, AnalysisRun, Observation, SourceArtifact, PARSER_VERSION,
     RULESET_VERSION,
@@ -31,6 +38,10 @@ pub use export::{
     VerifyResult,
 };
 pub use image::{inspect_raw, RawImage};
+pub use link::{has_exited, ProcessIndex, ProcessLink};
+pub use paths::data_dir;
+pub use rules::Flag;
+pub use when::normalize as normalize_time;
 pub use migrate::{CASE_FORMAT_CURRENT, USER_VERSION};
 pub use remote::{capture_ssh, powershell, ps_quote, read_pipes, Captured, RemoteFile};
 pub use resolve::{resolve_evidence, EvidenceRecord};

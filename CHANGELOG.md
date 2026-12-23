@@ -1,5 +1,57 @@
 # Changelog
 
+## 0.4.0 — Accurate evidence, new interface
+
+Results in cases made with earlier versions can be wrong or incomplete in the ways listed under Fixed. Open the case and choose **Read stored output again**, then run any plugin still marked **Older**.
+
+### Fixed: missing or misread data
+
+- Machine-wide Run keys were never found. RunOnce and 32-bit keys were not read
+- Services showed their start type instead of their state. Service DLLs and registry paths were dropped
+- Scheduled tasks had no times, arguments, or enabled state
+- Injections showed disassembly in place of the bytes
+- One invalid byte in plugin output discarded all of it
+- IPv6 addresses without a port were split in the wrong place
+- The Windows build was not recorded, so Volatility 2 plugins were offered for builds they do not support
+
+### Fixed: wrong findings
+
+- Exited processes were marked Hidden
+- `C:\Windows\explorer.exe` was flagged as an unexpected location
+- Loader flagged nearly every process and missed DLLs unlinked from all three lists
+- Path rules looked at arguments as well as the program path
+- Multiple counted exited processes
+- Reused PIDs linked evidence and parents to the wrong process, and some rows were matched by name
+- Listening and loopback sockets scored as outside connections
+- Hidden processes carried the MITRE ID for process hollowing. They now use Rootkit (T1014)
+- A new thread pulled in unrelated processes. It now holds the item, its direct evidence, and its parents
+
+### Fixed: stale state and integrity
+
+- Choosing another image kept the old image's rows
+- A run that found nothing was recorded as a failure, and a failed run did not say that its rows were old
+- A case stayed busy after the app closed during a job
+- Trace did not say when it was out of date, and left out some files and loader rows without saying so
+- Events with no time sorted to the top of the timeline
+- Writing an AI report broke an export that had been verified. Verification ignored extra files
+- Redaction masked only the first user name in a text, and missed IPv6 and Windows XP profile paths
+- An endpoint on another computer could receive case data without confirmation
+- The backup made before migration could miss recent writes
+
+### Added
+
+- New interface: grouped sidebar, overview, sortable and filterable tables, details pane with sources, activity log, light and dark themes, row density
+- **Read stored output again**, and the CLI commands `reprocess`, `status`, and `verify`
+- `VOLTRACE_HOME` to keep settings in another folder
+- End-to-end tests that run the CLI against a stand-in Volatility
+
+### Changed
+
+- Case format **4**. Version 0.3.0 cannot open a migrated case. See [docs/case-schema-v4.md](docs/case-schema-v4.md)
+- Uses the `windows.malware.*` plugin names first, with the older names as a fallback
+- Error messages name the plugin that failed
+- Connections no longer try `connscan` after an empty netscan and netstat. It supports only Windows XP and 2003, whose profiles already use it directly
+
 ## 0.3.0 — Trustworthy evidence
 
 Forensic integrity foundations for Memory Trace: stable observation identity, immutable plugin artifacts, auditable analyst work, frozen verifiable exports, and epistemically honest AI.

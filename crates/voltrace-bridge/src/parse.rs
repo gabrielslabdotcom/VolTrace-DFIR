@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use voltrace_core::{
-    AccountRow, ClipboardRow, CommandLineRow, ConnectionRow, ConsoleTextRow, DllRow, FileRow,
+    has_exited, normalize_time, AccountRow, ClipboardRow, CommandLineRow, ConnectionRow, ConsoleTextRow, DllRow, FileRow,
     FindingRow, LdrModuleRow, ModuleRow, PersistenceRow, ProcessRow, TimelineRow, VadRow, WindowRow,
 };
 use serde_json::Value;
@@ -11,8 +11,11 @@ use thiserror::Error;
 pub enum ParseError {
     #[error("Volatility output did not contain JSON")]
     NoJson,
-    #[error("invalid JSON: {0}")]
+    #[error("Volatility output was cut off or is not valid JSON: {0}")]
     Json(#[from] serde_json::Error),
+    /// Better to fail than to show an empty table that looks like a clean result.
+    #[error("Volatility returned {0} rows, but none had the expected columns")]
+    UnknownColumns(usize),
 }
 
 pub fn parse_processes(stdout: &str, source: &str) -> Result<Vec<ProcessRow>, ParseError> {
@@ -101,61 +104,108 @@ pub fn parse_dlls(stdout: &str, source: &str) -> Result<Vec<DllRow>, ParseError>
 }
 
 pub fn parse_services(stdout: &str, source: &str) -> Result<Vec<PersistenceRow>, ParseError> {
-    Ok(parse_rows(stdout)?
+    let rows = parse_rows(stdout)?;
+    let parsed = rows
         .iter()
         .filter_map(|row| {
-            let name = first_string(row, &["servicename", "name", "displayname"]);
-            name.map(|name| PersistenceRow {
+            let name = first_string(row, &["servicename", "name", "displayname", "display"])?;
+            let registry = first_string(row, &["binaryregistry"]);
+            let memory = first_string(row, &["binary", "binarypath", "path"]);
+            // The two can differ when a service was changed after it started.
+            let differs = match (&registry, &memory) {
+                (Some(registry), Some(memory)) => !registry.eq_ignore_ascii_case(memory),
+                _ => false,
+            };
+            let in_memory = memory.clone().filter(|_| differs);
+            Some(PersistenceRow {
                 kind: "service".into(),
                 name: Some(name),
-                detail: first_string(row, &["state", "start", "type"]),
-                path: first_string(row, &["binary", "path", "displayname"]),
+                detail: joined([
+                    first_string(row, &["state"]),
+                    first_string(row, &["start"]),
+                    first_string(row, &["type"]),
+                    first_string(row, &["dll", "servicedll"]).map(|dll| format!("Service DLL {dll}")),
+                    in_memory.map(|path| format!("Path in memory {path}")),
+                ]),
+                path: registry.or(memory),
                 pid: first_i64(row, &["pid", "processid"]),
-                at: None,
                 source: Some(source.to_string()),
                 raw_json: serde_json::to_string(row).ok(),
+                ..PersistenceRow::default()
             })
         })
-        .collect())
+        .collect();
+    recognized(rows.len(), parsed)
 }
 
 pub fn parse_tasks(stdout: &str, source: &str) -> Result<Vec<PersistenceRow>, ParseError> {
-    Ok(parse_rows(stdout)?
+    let rows = parse_rows(stdout)?;
+    let parsed = rows
         .iter()
         .filter_map(|row| {
-            let name = first_string(row, &["name", "taskname", "path"]);
-            name.map(|name| PersistenceRow {
+            let name = first_string(row, &["taskname", "name", "displayname", "path"])?;
+            let action = first_string(row, &["action"]);
+            let arguments = first_string(row, &["actionarguments"]);
+            let command = match (action, arguments) {
+                (Some(action), Some(arguments)) => Some(format!("{action} {arguments}")),
+                (action, _) => action,
+            };
+            let (at, at_meaning) = first_time(
+                row,
+                &[
+                    ("lastruntime", "last run"),
+                    ("lastrun", "last run"),
+                    ("lastsuccessfulruntime", "last successful run"),
+                    ("creationtime", "task created"),
+                    ("created", "task created"),
+                ],
+            );
+            let enabled = first_bool(row, &["enabled"])
+                .map(|enabled| if enabled { "enabled" } else { "disabled" }.to_string());
+            Some(PersistenceRow {
                 kind: "task".into(),
                 name: Some(name),
-                detail: first_string(row, &["action", "trigger", "state"]),
-                path: first_string(row, &["path", "key"]),
-                pid: None,
-                at: first_string(row, &["lastrun", "created", "nextrun"]),
+                detail: joined([
+                    enabled,
+                    first_string(row, &["triggertype", "trigger"]),
+                    first_string(row, &["triggerdescription"]),
+                    first_string(row, &["principalid"]).map(|user| format!("runs as {user}")),
+                    first_string(row, &["workingdirectory"]).map(|dir| format!("in {dir}")),
+                ]),
+                path: command,
+                at,
+                at_meaning,
                 source: Some(source.to_string()),
                 raw_json: serde_json::to_string(row).ok(),
+                ..PersistenceRow::default()
             })
         })
-        .collect())
+        .collect();
+    recognized(rows.len(), parsed)
 }
 
+/// Values under the Run and RunOnce keys. `printkey` also lists subkeys, and a
+/// placeholder for each hive without the key. Neither is an autorun entry.
 pub fn parse_run_keys(stdout: &str, source: &str) -> Result<Vec<PersistenceRow>, ParseError> {
     Ok(parse_rows(stdout)?
         .iter()
+        .filter(|row| row_type(row) != "key")
         .filter_map(|row| {
-            let name = first_string(row, &["name", "value"]);
-            let path = first_string(row, &["data", "value"]);
-            if name.is_none() && path.is_none() {
-                return None;
-            }
+            let command = first_string(row, &["data", "value"]).and_then(unwrap_quotes)?;
+            let (at, at_meaning) = first_time(
+                row,
+                &[("lastwritetime", "key last written"), ("lastwrite", "key last written")],
+            );
             Some(PersistenceRow {
                 kind: "run".into(),
-                name,
-                detail: first_string(row, &["type", "key"]),
-                path,
-                pid: None,
-                at: first_string(row, &["lastwritetime", "lastwrite"]),
+                name: first_string(row, &["name"]),
+                detail: first_string(row, &["key"]),
+                path: Some(command),
+                at,
+                at_meaning,
                 source: Some(source.to_string()),
                 raw_json: serde_json::to_string(row).ok(),
+                ..PersistenceRow::default()
             })
         })
         .collect())
@@ -164,17 +214,25 @@ pub fn parse_run_keys(stdout: &str, source: &str) -> Result<Vec<PersistenceRow>,
 pub fn parse_userassist(stdout: &str, source: &str) -> Result<Vec<PersistenceRow>, ParseError> {
     Ok(parse_rows(stdout)?
         .iter()
+        .filter(|row| row_type(row) != "key")
         .filter_map(|row| {
-            let name = first_string(row, &["name", "path", "value"]);
-            name.map(|name| PersistenceRow {
+            let name = first_string(row, &["name", "value"])?;
+            let (at, at_meaning) =
+                first_time(row, &[("lastupdated", "last run"), ("time", "last run")]);
+            Some(PersistenceRow {
                 kind: "userassist".into(),
                 name: Some(name),
-                detail: first_string(row, &["count", "id"]),
-                path: first_string(row, &["key", "hive"]),
-                pid: None,
-                at: first_string(row, &["lastupdated", "time"]),
+                detail: joined([
+                    first_string(row, &["count"]).map(|count| format!("run count {count}")),
+                    first_string(row, &["focuscount"]).map(|count| format!("focus count {count}")),
+                    first_string(row, &["timefocused"]).map(|time| format!("focused for {time}")),
+                ]),
+                path: first_string(row, &["hivename", "hive", "path", "key"]),
+                at,
+                at_meaning,
                 source: Some(source.to_string()),
                 raw_json: serde_json::to_string(row).ok(),
+                ..PersistenceRow::default()
             })
         })
         .collect())
@@ -190,6 +248,14 @@ pub fn parse_shellbags(stdout: &str, source: &str) -> Result<Vec<PersistenceRow>
                 let registry = first_string(row, &["registry"]);
                 let key = first_string(row, &["key"]);
                 let unicode = first_string(row, &["unicode"]);
+                let (at, at_meaning) = first_time(
+                    row,
+                    &[
+                        ("access", "folder accessed"),
+                        ("create", "folder created"),
+                        ("lastwrite", "key last written"),
+                    ],
+                );
                 let detail = [registry, key, unicode]
                     .into_iter()
                     .flatten()
@@ -200,33 +266,47 @@ pub fn parse_shellbags(stdout: &str, source: &str) -> Result<Vec<PersistenceRow>
                     name: Some(name),
                     detail: if detail.is_empty() { None } else { Some(detail) },
                     path,
-                    pid: None,
-                    at: first_string(row, &["access", "create", "lastwrite"]),
+                    at,
+                    at_meaning,
                     source: Some(source.to_string()),
                     raw_json: serde_json::to_string(row).ok(),
+                    ..PersistenceRow::default()
                 }
             })
         })
         .collect())
 }
 
+/// Shimcache times are the file's own modified time. They do not show execution.
 pub fn parse_shimcache(stdout: &str, source: &str) -> Result<Vec<PersistenceRow>, ParseError> {
-    Ok(parse_rows(stdout)?
+    let rows = parse_rows(stdout)?;
+    let parsed = rows
         .iter()
         .filter_map(|row| {
-            let path = first_string(row, &["filepath", "path", "name"]);
-            path.map(|path| PersistenceRow {
+            let path = first_string(row, &["filepath", "path", "name"])?;
+            let (at, at_meaning) = first_time(
+                row,
+                &[("lastmodified", "file modified"), ("lastupdate", "entry updated")],
+            );
+            let flag = first_bool(row, &["execflag", "executed"])
+                .map(|set| if set { "execution flag set" } else { "execution flag not set" }.to_string());
+            Some(PersistenceRow {
                 kind: "shimcache".into(),
                 name: Some(path.clone()),
-                detail: first_string(row, &["execflag", "executed"]),
+                detail: joined([
+                    flag,
+                    first_string(row, &["filesize"]).map(|size| format!("{size} bytes")),
+                ]),
                 path: Some(path),
-                pid: None,
-                at: first_string(row, &["lastmodified", "lastupdate"]),
+                at,
+                at_meaning,
                 source: Some(source.to_string()),
                 raw_json: serde_json::to_string(row).ok(),
+                ..PersistenceRow::default()
             })
         })
-        .collect())
+        .collect();
+    recognized(rows.len(), parsed)
 }
 
 pub fn parse_console_text(stdout: &str, source: &str) -> Result<Vec<ConsoleTextRow>, ParseError> {
@@ -266,14 +346,11 @@ pub fn parse_console_text(stdout: &str, source: &str) -> Result<Vec<ConsoleTextR
         };
         rows.push(ConsoleTextRow {
             pid,
-            process: if kind == "history" {
-                application.clone().or(process)
-            } else {
-                application.clone().or(process)
-            },
+            process: application.clone().or(process),
             kind: kind.into(),
             text,
             source: Some(source.to_string()),
+            ..ConsoleTextRow::default()
         });
     }
     Ok(rows)
@@ -359,6 +436,7 @@ fn console_block(lines: &[&str], source: &str) -> Vec<ConsoleTextRow> {
             kind: "console".into(),
             text: header.join("\n"),
             source: Some(source.to_string()),
+            ..ConsoleTextRow::default()
         });
     }
     for (index, command) in commands {
@@ -368,6 +446,7 @@ fn console_block(lines: &[&str], source: &str) -> Vec<ConsoleTextRow> {
             kind: "history".into(),
             text: format!("Cmd #{index}: {command}"),
             source: Some(source.to_string()),
+            ..ConsoleTextRow::default()
         });
     }
     rows
@@ -414,56 +493,47 @@ fn command_line(line: &str) -> Option<(u32, String)> {
     Some((index, command.to_string()))
 }
 
+/// One line describing the OS, from `windows.info`.
 pub fn parse_banner(stdout: &str) -> Result<Option<String>, ParseError> {
-    let rows = parse_rows(stdout)?;
-    if rows.is_empty() {
-        return Ok(None);
-    }
     let mut fields: BTreeMap<String, String> = BTreeMap::new();
-    for row in rows {
+    for row in parse_rows(stdout)? {
         let key = first_string(&row, &["variable", "key", "name"]);
         let value = first_string(&row, &["value", "val"]);
         if let (Some(key), Some(value)) = (key, value) {
             fields.insert(normalize(&key), value);
         }
     }
-    if fields.is_empty() {
-        return Ok(None);
-    }
-    let labels = [
-        ("ntbuild", "NT build"),
-        ("major", "major"),
-        ("minor", "minor"),
-        ("is64bit", "64-bit"),
-        ("machine", "machine"),
-        ("systemtime", "system time"),
-        ("kernelbase", "kernel base"),
-    ];
-    let mut parts = Vec::new();
-    for (key, label) in labels {
-        if let Some(value) = fields.get(key) {
-            if key == "is64bit" {
-                let flag = value.eq_ignore_ascii_case("true") || value == "1";
-                parts.push(if flag {
-                    "64-bit".to_string()
-                } else {
-                    "32-bit".to_string()
-                });
-            } else {
-                parts.push(format!("{label} {value}"));
-            }
-        }
-    }
-    if parts.is_empty() {
-        parts = fields
-            .iter()
-            .take(6)
-            .map(|(key, value)| format!("{key} {value}"))
-            .collect();
-    }
-    Ok(Some(parts.join(" · ")))
+    let field = |key: &str| fields.get(key).cloned();
+    // "Major/Minor" is "15.19041": the second part is the build. NTBuildLab
+    // starts with the build too, as in "19041.1.amd64fre.vb_release".
+    let build = field("ntbuild")
+        .or_else(|| field("majorminor").and_then(|text| text.rsplit('.').next().map(str::to_string)))
+        .or_else(|| field("ntbuildlab").and_then(|text| text.split('.').next().map(str::to_string)))
+        .filter(|text| text.chars().all(|ch| ch.is_ascii_digit()));
+    let version = match (field("ntmajorversion"), field("ntminorversion")) {
+        (Some(major), Some(minor)) => Some(format!("Windows NT {major}.{minor}")),
+        _ => None,
+    };
+    let bits = field("is64bit").map(|value| {
+        let wide = value.eq_ignore_ascii_case("true") || value == "1";
+        if wide { "64-bit" } else { "32-bit" }.to_string()
+    });
+    Ok(joined([
+        version,
+        build.map(|build| format!("NT build {build}")),
+        field("csdversion").filter(|text| text != "0").map(|pack| format!("service pack {pack}")),
+        bits,
+        field("ntproducttype").map(|kind| format!("product {kind}")),
+        field("systemtime").map(|time| format!("system time {time}")),
+        field("ntsystemroot").map(|root| format!("system root {root}")),
+        field("kernelbase").map(|base| format!("kernel base {base}")),
+    ]))
 }
 
+/// Processes that a memory scan found but the active list lacks.
+///
+/// An exited process is also missing from the active list, so a row with an
+/// exit time is not hidden.
 pub fn parse_hidden_processes(stdout: &str, source: &str) -> Result<Vec<ProcessRow>, ParseError> {
     let rows = parse_rows(stdout)?;
     Ok(rows
@@ -478,6 +548,9 @@ pub fn parse_hidden_processes(stdout: &str, source: &str) -> Result<Vec<ProcessR
             if process.pid.is_none() && process.name.is_none() {
                 return None;
             }
+            if has_exited(&process) {
+                return None;
+            }
             process.hidden = true;
             Some(process)
         })
@@ -485,7 +558,7 @@ pub fn parse_hidden_processes(stdout: &str, source: &str) -> Result<Vec<ProcessR
 }
 
 pub fn parse_clipboard(stdout: &str, source: &str) -> Result<Vec<ClipboardRow>, ParseError> {
-    if let Ok(rows) = parse_rows(stdout) {
+    if let Some(rows) = json_rows(stdout)? {
         let parsed: Vec<_> = rows
             .iter()
             .filter_map(|row| {
@@ -499,15 +572,13 @@ pub fn parse_clipboard(stdout: &str, source: &str) -> Result<Vec<ClipboardRow>, 
                 })
             })
             .collect();
-        if !parsed.is_empty() {
-            return Ok(parsed);
-        }
+        return recognized(rows.len(), parsed);
     }
     Ok(clipboard_text(stdout, source))
 }
 
 pub fn parse_files(stdout: &str, source: &str) -> Result<Vec<FileRow>, ParseError> {
-    if let Ok(rows) = parse_rows(stdout) {
+    if let Some(rows) = json_rows(stdout)? {
         let parsed: Vec<_> = rows
             .iter()
             .filter_map(|row| {
@@ -516,18 +587,17 @@ pub fn parse_files(stdout: &str, source: &str) -> Result<Vec<FileRow>, ParseErro
                     name: Some(name),
                     offset: first_offset(row, &["offset", "offsetp", "physicaloffset"]),
                     source: Some(source.to_string()),
+                    ..FileRow::default()
                 })
             })
             .collect();
-        if !parsed.is_empty() {
-            return Ok(parsed);
-        }
+        return recognized(rows.len(), parsed);
     }
     Ok(file_text(stdout, source))
 }
 
 pub fn parse_windows(stdout: &str, source: &str) -> Result<Vec<WindowRow>, ParseError> {
-    if let Ok(rows) = parse_rows(stdout) {
+    if let Some(rows) = json_rows(stdout)? {
         let parsed: Vec<_> = rows
             .iter()
             .filter_map(|row| {
@@ -542,50 +612,51 @@ pub fn parse_windows(stdout: &str, source: &str) -> Result<Vec<WindowRow>, Parse
                     pid: first_i64(row, &["pid"]),
                     offset: first_offset(row, &["offset", "windowoffset"]),
                     source: Some(source.to_string()),
+                    ..WindowRow::default()
                 })
             })
             .collect();
-        if !parsed.is_empty() {
-            return Ok(parsed);
-        }
+        return recognized(rows.len(), parsed);
     }
     Ok(window_text(stdout, source))
 }
 
 pub fn parse_timeliner(stdout: &str, source: &str) -> Result<Vec<TimelineRow>, ParseError> {
-    if let Ok(rows) = parse_rows(stdout) {
+    if let Some(rows) = json_rows(stdout)? {
         let parsed: Vec<_> = rows
             .iter()
             .filter_map(|row| {
                 let at = first_string(row, &["time", "created", "start", "timestamp", "datetime"])?;
-                let kind = first_string(row, &["plugin", "type", "kind"]).unwrap_or_else(|| "event".into());
-                let body = first_string(row, &["description", "item", "header", "details", "name", "path"])
-                    .unwrap_or_else(|| "event".into());
+                let mut parts: Vec<String> = Vec::new();
+                for name in ["plugin", "header", "type", "item", "description", "details", "name", "path"] {
+                    if let Some(text) = first_string(row, &[name]).filter(|text| !parts.contains(text)) {
+                        parts.push(text);
+                    }
+                }
+                let summary = if parts.is_empty() { "event".to_string() } else { parts.join(" ") };
+                let pid = first_i64(row, &["pid"]).or_else(|| pid_in_text(&summary));
                 Some(TimelineRow {
                     at,
                     kind: "timeliner".into(),
-                    summary: format!("{kind} {body}"),
-                    pid: first_i64(row, &["pid"]),
+                    summary,
+                    pid,
                     source: Some(source.to_string()),
+                    ..TimelineRow::default()
                 })
             })
             .collect();
-        if !parsed.is_empty() {
-            return Ok(parsed);
-        }
+        return recognized(rows.len(), parsed);
     }
     Ok(timeline_text(stdout, source))
 }
 
 pub fn parse_hashdump(stdout: &str, source: &str) -> Result<Vec<AccountRow>, ParseError> {
-    if let Ok(rows) = parse_rows(stdout) {
+    if let Some(rows) = json_rows(stdout)? {
         let parsed: Vec<_> = rows
             .iter()
             .filter_map(|row| hash_row(row, source))
             .collect();
-        if !parsed.is_empty() {
-            return Ok(parsed);
-        }
+        return recognized(rows.len(), parsed);
     }
     Ok(hashdump_text(stdout, source))
 }
@@ -620,12 +691,10 @@ pub fn parse_cachedump(stdout: &str, source: &str) -> Result<Vec<AccountRow>, Pa
 }
 
 pub fn connections_from_output(stdout: &str, source: &str) -> Result<Vec<ConnectionRow>, ParseError> {
-    if let Ok(rows) = parse_connections(stdout, source) {
-        if !rows.is_empty() {
-            return Ok(rows);
-        }
+    match parse_connections(stdout, source) {
+        Err(ParseError::NoJson) => Ok(connection_text(stdout, source)),
+        parsed => parsed,
     }
-    Ok(connection_text(stdout, source))
 }
 
 fn secret_rows(
@@ -635,7 +704,7 @@ fn secret_rows(
     names: &[&str],
     values: &[&str],
 ) -> Result<Vec<AccountRow>, ParseError> {
-    if let Ok(rows) = parse_rows(stdout) {
+    if let Some(rows) = json_rows(stdout)? {
         let parsed: Vec<_> = rows
             .iter()
             .filter_map(|row| {
@@ -653,9 +722,7 @@ fn secret_rows(
                 })
             })
             .collect();
-        if !parsed.is_empty() {
-            return Ok(parsed);
-        }
+        return recognized(rows.len(), parsed);
     }
     let text = stdout.trim();
     if text.is_empty() {
@@ -809,11 +876,12 @@ fn file_text(stdout: &str, source: &str) -> Vec<FileRow> {
         .lines()
         .filter_map(|line| {
             let offset = line.split_whitespace().find(|part| part.starts_with("0x"))?.to_string();
-            let name = line.split_whitespace().find(|part| part.contains('\\') || part.contains('/'))?;
+            let name = line[line.find('\\')?..].trim_end();
             Some(FileRow {
                 name: Some(name.to_string()),
                 offset: Some(offset),
                 source: Some(source.to_string()),
+                ..FileRow::default()
             })
         })
         .collect()
@@ -838,6 +906,7 @@ fn window_text(stdout: &str, source: &str) -> Vec<WindowRow> {
                 pid: None,
                 offset,
                 source: Some(source.to_string()),
+                ..WindowRow::default()
             })
         })
         .collect()
@@ -851,19 +920,31 @@ fn timeline_text(stdout: &str, source: &str) -> Vec<TimelineRow> {
             if trimmed.len() < 16 {
                 return None;
             }
-            let at = trimmed.split_whitespace().next()?.to_string();
-            if !at.contains('-') && !at.contains('/') {
-                return None;
-            }
+            // "2012-07-22 02:42:32 UTC+0000|[PROCESS]|name|PID: 4/PPID: 0"
+            let (at, summary) = match trimmed.split_once('|') {
+                Some((at, rest)) => (at.trim().to_string(), rest.replace('|', " ")),
+                None => (trimmed.split_whitespace().next()?.to_string(), trimmed.to_string()),
+            };
+            normalize_time(&at)?;
             Some(TimelineRow {
                 at,
                 kind: "timeliner".into(),
-                summary: trimmed.to_string(),
-                pid: None,
+                pid: pid_in_text(&summary),
+                summary,
                 source: Some(source.to_string()),
+                ..TimelineRow::default()
             })
         })
         .collect()
+}
+
+fn pid_in_text(text: &str) -> Option<i64> {
+    let (before, rest) = text.split_once("PID: ")?;
+    if before.ends_with('P') {
+        return None;
+    }
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
 }
 
 fn connection_text(stdout: &str, source: &str) -> Vec<ConnectionRow> {
@@ -893,7 +974,7 @@ fn connection_text(stdout: &str, source: &str) -> Vec<ConnectionRow> {
             created: None,
             offset: parts.first().filter(|part| part.starts_with("0x")).map(|part| (*part).to_string()),
             source: Some(source.to_string()),
-            raw_json: None,
+            ..ConnectionRow::default()
         });
     }
     rows
@@ -919,17 +1000,76 @@ pub fn symbol_failure(stderr: &str, status: i32) -> bool {
         || lower.contains("no suitable symbol")
 }
 
-fn parse_rows(stdout: &str) -> Result<Vec<BTreeMap<String, Value>>, ParseError> {
-    let json = json_slice(stdout).ok_or(ParseError::NoJson)?;
-    let value: Value = serde_json::from_str(json)?;
-    Ok(flatten_rows(&value))
+/// True when this Volatility 3 does not have the requested plugin name.
+pub fn plugin_missing(stderr: &str, status: i32) -> bool {
+    status == 2 && stderr.to_ascii_lowercase().contains("invalid choice")
 }
 
+/// Version from the banner Volatility prints before its output.
+pub fn tool_version(output: &str) -> Option<String> {
+    output.lines().take(20).find_map(|line| {
+        let (before, version) = line.split_once("Framework ")?;
+        if !before.contains("Volatility") {
+            return None;
+        }
+        let version = version.split_whitespace().next()?;
+        let name = if version.starts_with('2') && !before.contains("Volatility 3") {
+            "Volatility"
+        } else {
+            "Volatility 3"
+        };
+        Some(format!("{name} {version}"))
+    })
+}
+
+fn parse_rows(stdout: &str) -> Result<Vec<BTreeMap<String, Value>>, ParseError> {
+    json_rows(stdout)?.ok_or(ParseError::NoJson)
+}
+
+/// Rows from JSON output. `None` means the output holds no JSON at all.
+fn json_rows(stdout: &str) -> Result<Option<Vec<BTreeMap<String, Value>>>, ParseError> {
+    let Some(json) = json_slice(stdout) else {
+        return Ok(None);
+    };
+    // Text may follow the JSON, so read exactly one value.
+    let mut values = serde_json::Deserializer::from_str(json).into_iter::<Value>();
+    match values.next() {
+        Some(value) => Ok(Some(flatten_rows(&value?))),
+        None => Ok(None),
+    }
+}
+
+fn recognized<T>(seen: usize, parsed: Vec<T>) -> Result<Vec<T>, ParseError> {
+    if seen > 0 && parsed.is_empty() {
+        return Err(ParseError::UnknownColumns(seen));
+    }
+    Ok(parsed)
+}
+
+/// Find where the JSON starts. Volatility can print a banner or warnings first,
+/// and those may contain brackets of their own.
+///
+/// Only the first plausible start counts. Trying later ones would turn
+/// truncated output into a table with a single row.
 fn json_slice(stdout: &str) -> Option<&str> {
-    let start = stdout.find(['{', '['])?;
-    let slice = stdout[start..].trim();
-    let end = slice.rfind(['}', ']'])?;
-    Some(&slice[..=end])
+    let mut offset = 0;
+    for line in stdout.split_inclusive('\n') {
+        let indent = line.len() - line.trim_start().len();
+        let rest = &stdout[offset + indent..];
+        let mut chars = rest.chars();
+        let open = chars.next();
+        let next = chars.find(|ch| !ch.is_whitespace());
+        let plausible = match open {
+            Some('[') => matches!(next, Some('{' | '[' | ']')),
+            Some('{') => matches!(next, Some('"' | '}')),
+            _ => false,
+        };
+        if plausible {
+            return Some(rest);
+        }
+        offset += line.len();
+    }
+    None
 }
 
 fn flatten_rows(value: &Value) -> Vec<BTreeMap<String, Value>> {
@@ -979,7 +1119,7 @@ fn process_from_row(row: &BTreeMap<String, Value>, source: &str) -> ProcessRow {
         pid: first_i64(row, &["pid"]),
         ppid: first_i64(row, &["ppid"]),
         name: first_string(row, &["imagefilename", "name", "process"]),
-        offset: first_offset(row, &["offsetv", "offset"]),
+        offset: first_offset(row, &["offsetv", "offsetvirtual", "offset", "offsetp"]),
         threads: first_i64(row, &["threads", "thds"]),
         handles: first_i64(row, &["handles", "hnds"]),
         session: first_i64(row, &["sessionid", "sess", "session"]),
@@ -988,14 +1128,14 @@ fn process_from_row(row: &BTreeMap<String, Value>, source: &str) -> ProcessRow {
         exit_time: first_string(row, &["exittime", "exit"]),
         source: Some(source.to_string()),
         raw_json: serde_json::to_string(row).ok(),
-        hidden: false,
+        ..ProcessRow::default()
     }
 }
 
 fn connection_from_row(row: &BTreeMap<String, Value>, source: &str) -> ConnectionRow {
     let mut local_addr = first_string(row, &["localaddr", "localaddress"]);
     let mut local_port = first_i64(row, &["localport"]);
-    let mut foreign_addr = first_string(row, &["foreignaddr", "foreignaddress", "remoteaddr"]);
+    let mut foreign_addr = first_string(row, &["foreignaddr", "foreignaddress", "remoteaddress", "remoteaddr"]);
     let mut foreign_port = first_i64(row, &["foreignport", "remoteport"]);
     if local_port.is_none() {
         if let Some(addr) = local_addr.clone() {
@@ -1023,24 +1163,14 @@ fn connection_from_row(row: &BTreeMap<String, Value>, source: &str) -> Connectio
         pid: first_i64(row, &["pid"]),
         owner: first_string(row, &["owner", "process", "imagefilename"]),
         created: first_string(row, &["created", "createtime"]),
-        offset: first_offset(row, &["offset"]),
+        offset: first_offset(row, &["offset", "offsetv", "offsetp"]),
         source: Some(source.to_string()),
         raw_json: serde_json::to_string(row).ok(),
+        ..ConnectionRow::default()
     }
 }
 
 fn finding_from_row(row: &BTreeMap<String, Value>, source: &str) -> FindingRow {
-    let preview = first_string(
-        row,
-        &["hexdump", "disasm", "notes", "content", "data", "preview"],
-    )
-    .map(|text| {
-        let mut compact = text.replace('\u{0}', "");
-        if compact.chars().count() > 8192 {
-            compact = compact.chars().take(8192).collect::<String>() + "…";
-        }
-        compact
-    });
     FindingRow {
         pid: first_i64(row, &["pid"]),
         process: first_string(row, &["process", "imagefilename", "name"]),
@@ -1048,9 +1178,14 @@ fn finding_from_row(row: &BTreeMap<String, Value>, source: &str) -> FindingRow {
         end_vpn: first_offset(row, &["endvpn", "end", "vpnend"]),
         tag: first_string(row, &["tag"]),
         protection: first_string(row, &["protection", "protect"]),
-        preview,
+        preview: first_string(row, &["hexdump", "content", "data", "preview"]).map(|text| clip_text(&text)),
+        disasm: first_string(row, &["disasm"])
+            .and_then(unwrap_quotes)
+            .map(|text| clip_text(&text)),
+        notes: first_string(row, &["notes"]),
         source: Some(source.to_string()),
         raw_json: serde_json::to_string(row).ok(),
+        ..FindingRow::default()
     }
 }
 
@@ -1065,6 +1200,7 @@ fn ldr_from_row(row: &BTreeMap<String, Value>, source: &str) -> LdrModuleRow {
         mapped_path: first_string(row, &["mappedpath", "path"]),
         source: Some(source.to_string()),
         raw_json: serde_json::to_string(row).ok(),
+        ..LdrModuleRow::default()
     }
 }
 
@@ -1083,6 +1219,7 @@ fn vad_from_row(row: &BTreeMap<String, Value>, source: &str) -> VadRow {
         commit_charge: first_i64(row, &["commitcharge", "commit"]),
         source: Some(source.to_string()),
         raw_json: serde_json::to_string(row).ok(),
+        ..VadRow::default()
     }
 }
 
@@ -1094,6 +1231,7 @@ fn command_from_row(row: &BTreeMap<String, Value>, source: &str) -> CommandLineR
             .filter(|text| !unreadable_command(text)),
         source: Some(source.to_string()),
         raw_json: serde_json::to_string(row).ok(),
+        ..CommandLineRow::default()
     }
 }
 
@@ -1112,6 +1250,7 @@ fn module_from_row(row: &BTreeMap<String, Value>, source: &str) -> ModuleRow {
         load_time: first_string(row, &["loadtime", "createtime", "time"]),
         source: Some(source.to_string()),
         raw_json: serde_json::to_string(row).ok(),
+        ..ModuleRow::default()
     }
 }
 
@@ -1126,6 +1265,7 @@ fn dll_from_row(row: &BTreeMap<String, Value>, source: &str) -> DllRow {
         load_time: first_string(row, &["loadtime", "createtime"]),
         source: Some(source.to_string()),
         raw_json: serde_json::to_string(row).ok(),
+        ..DllRow::default()
     }
 }
 
@@ -1152,14 +1292,53 @@ fn first_offset(row: &BTreeMap<String, Value>, names: &[&str]) -> Option<String>
     value_string(value)
 }
 
+/// The first requested column that holds a value. Order matters: callers list
+/// the preferred column first.
 fn find<'a>(row: &'a BTreeMap<String, Value>, names: &[&str]) -> Option<&'a Value> {
-    for (key, value) in row {
-        let normalized = normalize(key);
-        if names.iter().any(|name| normalized == *name) {
-            return Some(value);
+    names.iter().find_map(|name| {
+        row.iter()
+            .find(|(key, value)| normalize(key) == *name && value_string(value).is_some())
+            .map(|(_, value)| value)
+    })
+}
+
+/// Like `first_string`, but skips times that are unset, such as 1601-01-01.
+/// Returns the text with the meaning paired to the column it came from.
+fn first_time(row: &BTreeMap<String, Value>, names: &[(&str, &str)]) -> (Option<String>, Option<String>) {
+    for (name, meaning) in names {
+        if let Some(text) = first_string(row, &[name]).filter(|text| normalize_time(text).is_some()) {
+            return (Some(text), Some((*meaning).to_string()));
         }
     }
-    None
+    (None, None)
+}
+
+/// Volatility 3 wraps registry data and disassembly in one extra pair of
+/// quotes. Remove that pair, but leave quotes that belong to the value.
+fn unwrap_quotes(text: String) -> Option<String> {
+    let inner = text
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'));
+    let Some(inner) = inner else { return Some(text) };
+    // `"C:\a.exe" "b"` starts and ends with a quote but is not wrapped: its next
+    // quote closes a path instead of opening an argument.
+    let closes_early = inner
+        .find('"')
+        .is_some_and(|at| at > 0 && !inner[..at].ends_with(char::is_whitespace));
+    if closes_early {
+        return Some(text);
+    }
+    let inner = inner.trim();
+    (!inner.is_empty()).then(|| inner.to_string())
+}
+
+fn joined(parts: impl IntoIterator<Item = Option<String>>) -> Option<String> {
+    let text = parts.into_iter().flatten().collect::<Vec<_>>().join(" · ");
+    (!text.is_empty()).then_some(text)
+}
+
+fn row_type(row: &BTreeMap<String, Value>) -> String {
+    first_string(row, &["type"]).unwrap_or_default().to_ascii_lowercase()
 }
 
 fn normalize(key: &str) -> String {
@@ -1199,7 +1378,11 @@ fn value_i64(value: &Value) -> Option<i64> {
     if let Some(number) = value.as_u64() {
         return i64::try_from(number).ok();
     }
-    value.as_str()?.trim().parse().ok()
+    let text = value.as_str()?.trim();
+    match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        Some(hex) => i64::from_str_radix(hex, 16).ok(),
+        None => text.parse().ok(),
+    }
 }
 
 fn value_bool(value: &Value) -> Option<bool> {
@@ -1217,11 +1400,17 @@ fn value_bool(value: &Value) -> Option<bool> {
     }
 }
 
+/// Split `host:port`. A bare IPv6 address is not split: its last group is not a port.
 fn split_host_port(addr: &str) -> Option<(String, Option<i64>)> {
     let (host, port) = addr.rsplit_once(':')?;
     if host.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
         return None;
     }
+    let host = match host.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+        Some(inner) => inner,
+        None if host.contains(':') => return None,
+        None => host,
+    };
     Some((host.to_string(), port.parse().ok()))
 }
 
@@ -1470,5 +1659,131 @@ HomeGroupUser$:1002:aad3b435b51404eeaad3b435b51404ee:91c34c06b7988e216c3bfeb9530
         let found = parse_files(files, "volatility2").unwrap();
         assert_eq!(found[0].name.as_deref(), Some("\\KB00207877.exe"));
         assert_eq!(found[0].offset.as_deref(), Some("0x7b"));
+    }
+
+    // The fixtures below use the exact column names of Volatility 3 2.28.
+
+    #[test]
+    fn services_show_state_registry_path_and_dll() {
+        let raw = r#"[{"Binary":"\\Driver\\x","Binary (Registry)":"%SystemRoot%\\system32\\svchost.exe -k netsvcs","Display":"BITS service","Dll":"C:\\evil\\bits.dll","Name":"BITS","Offset":1,"Order":2,"PID":900,"Start":"SERVICE_AUTO_START","State":"SERVICE_RUNNING","Type":"SERVICE_WIN32_SHARE_PROCESS"}]"#;
+        let row = &parse_services(raw, "volatility3").unwrap()[0];
+        assert_eq!(row.name.as_deref(), Some("BITS"));
+        let detail = row.detail.as_deref().unwrap();
+        assert!(detail.starts_with("SERVICE_RUNNING"));
+        assert!(detail.contains(r"Service DLL C:\evil\bits.dll"));
+        assert_eq!(row.path.as_deref(), Some(r"%SystemRoot%\system32\svchost.exe -k netsvcs"));
+    }
+
+    #[test]
+    fn tasks_keep_time_arguments_and_state() {
+        let raw = r#"[{"Action":"cmd.exe","Action Arguments":"/c x.bat","Action Type":"Exe","Creation Time":"2024-01-01T00:00:00+00:00","Enabled":false,"Last Run Time":"2024-02-01T00:00:00+00:00","Task Name":"Evil","Trigger Type":"Boot"},{"Action":"a.exe","Creation Time":"2024-01-01T00:00:00+00:00","Last Run Time":"1601-01-01T00:00:00+00:00","Task Name":"Never ran"}]"#;
+        let rows = parse_tasks(raw, "volatility3").unwrap();
+        assert_eq!(rows[0].at.as_deref(), Some("2024-02-01T00:00:00+00:00"));
+        assert_eq!(rows[0].at_meaning.as_deref(), Some("last run"));
+        assert_eq!(rows[0].path.as_deref(), Some("cmd.exe /c x.bat"));
+        assert_eq!(rows[0].detail.as_deref(), Some("disabled · Boot"));
+        assert_eq!(rows[1].at_meaning.as_deref(), Some("task created"));
+    }
+
+    #[test]
+    fn run_keys_skip_subkeys_and_missing_hives() {
+        let raw = r#"[
+          {"Data":"","Hive Offset":1,"Key":"\\SOFTWARE\\Run","Last Write Time":"2024-01-01T00:00:00+00:00","Name":"AutorunsDisabled","Type":"Key","Volatile":false},
+          {"Data":null,"Hive Offset":2,"Key":"?\\Run","Last Write Time":null,"Name":null,"Type":"Key","Volatile":null},
+          {"Data":"\"\"C:\\Program Files\\a.exe\" /q\"","Hive Offset":1,"Key":"\\SOFTWARE\\Run","Last Write Time":"2024-01-01T00:00:00+00:00","Name":"Agent","Type":"REG_SZ","Volatile":false}]"#;
+        let rows = parse_run_keys(raw, "volatility3").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].path.as_deref(), Some(r#""C:\Program Files\a.exe" /q"#));
+        assert_eq!(rows[0].at_meaning.as_deref(), Some("key last written"));
+    }
+
+    #[test]
+    fn only_the_added_quotes_are_removed() {
+        let unwrap = |text: &str| unwrap_quotes(text.to_string());
+        assert_eq!(unwrap(r#""C:\a.exe""#).as_deref(), Some(r"C:\a.exe"));
+        assert_eq!(unwrap(r#""cmd /c "x"""#).as_deref(), Some(r#"cmd /c "x""#));
+        assert_eq!(unwrap(r#""C:\a.exe" "b""#).as_deref(), Some(r#""C:\a.exe" "b""#));
+        assert_eq!(unwrap(r#""""#), None);
+    }
+
+    #[test]
+    fn userassist_and_shimcache_times_say_what_they_mean() {
+        let raw = r#"[{"Count":null,"Name":null,"Path":"ntuser.dat\\Count","Type":"Key","Last Updated":null},{"Count":3,"Focus Count":2,"Hive Name":"ntuser.dat","Last Updated":"2024-01-02T00:00:00+00:00","Name":"cmd.exe","Path":"ntuser.dat\\Count","Type":"Value"}]"#;
+        let rows = parse_userassist(raw, "volatility3").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].detail.as_deref(), Some("run count 3 · focus count 2"));
+
+        let raw = r#"[{"Exec Flag":true,"File Path":"C:\\a.exe","File Size":10,"Last Modified":"2020-01-02T00:00:00+00:00","Last Update":null,"Order":0}]"#;
+        let row = &parse_shimcache(raw, "volatility3").unwrap()[0];
+        assert_eq!(row.at_meaning.as_deref(), Some("file modified"));
+    }
+
+    #[test]
+    fn exited_processes_are_not_hidden() {
+        let raw = r#"[{"Exit Time":"2024-01-01 00:00:00+00:00","Name":"old.exe","Offset(Virtual)":17,"PID":5,"csrss":false,"pslist":false,"psscan":true,"thrdscan":false},{"Exit Time":"","Name":"evil.exe","Offset(Virtual)":18,"PID":6,"csrss":false,"pslist":false,"psscan":true,"thrdscan":true}]"#;
+        let rows = parse_hidden_processes(raw, "volatility3").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name.as_deref(), Some("evil.exe"));
+        assert_eq!(rows[0].offset.as_deref(), Some("0x12"));
+    }
+
+    #[test]
+    fn injections_keep_hexdump_disassembly_and_notes_apart() {
+        let raw = r#"[{"CommitCharge":1,"Disasm":"\"0x1000:\tpush\tebp\"","End VPN":8191,"File output":"Disabled","Hexdump":"4d 5a 90 00","Notes":"MZ header","PID":9,"PrivateMemory":1,"Process":"a.exe","Protection":"PAGE_EXECUTE_READWRITE","Start VPN":4096,"Tag":"VadS"}]"#;
+        let row = &parse_findings(raw, "volatility3").unwrap()[0];
+        assert_eq!(row.preview.as_deref(), Some("4d 5a 90 00"));
+        assert_eq!(row.disasm.as_deref(), Some("0x1000:\tpush\tebp"));
+        assert_eq!(row.notes.as_deref(), Some("MZ header"));
+    }
+
+    #[test]
+    fn banner_reports_the_build() {
+        let raw = r#"[{"Variable":"Kernel Base","Value":"0xf800"},{"Variable":"Is64Bit","Value":"True"},{"Variable":"Major/Minor","Value":"15.19041"},{"Variable":"SystemTime","Value":"2024-01-01 00:00:00+00:00"},{"Variable":"NtMajorVersion","Value":"10"},{"Variable":"NtMinorVersion","Value":"0"}]"#;
+        let banner = parse_banner(raw).unwrap().unwrap();
+        assert!(banner.starts_with("Windows NT 10.0 · NT build 19041 · 64-bit"), "{banner}");
+    }
+
+    #[test]
+    fn ipv6_addresses_are_not_cut() {
+        assert_eq!(split_host_port("fe80::1:443"), None);
+        assert_eq!(split_host_port("[::1]:80"), Some(("::1".into(), Some(80))));
+        assert_eq!(split_host_port("10.0.0.5:443"), Some(("10.0.0.5".into(), Some(443))));
+        let raw = r#"[{"ForeignAddr":"::","ForeignPort":0,"LocalAddr":"::1","LocalPort":0,"PID":1,"Proto":"TCPv6"},{"ForeignAddr":"*","LocalAddr":"fe80::1:22","PID":1,"Proto":"UDPv6"}]"#;
+        let rows = parse_connections(raw, "volatility3").unwrap();
+        assert_eq!(rows[0].local_addr.as_deref(), Some("::1"));
+        assert_eq!(rows[1].local_addr.as_deref(), Some("fe80::1:22"));
+        assert_eq!(rows[1].local_port, None);
+    }
+
+    #[test]
+    fn bad_output_is_an_error_and_not_an_empty_result() {
+        assert!(matches!(parse_processes("Volatility 3 Framework 2.28.0\n", "v"), Err(ParseError::NoJson)));
+        let cut = "[\n  {\n    \"PID\": 4\n  },\n  {\n    \"PID\":";
+        assert!(matches!(parse_processes(cut, "v"), Err(ParseError::Json(_))));
+        assert!(matches!(parse_services(r#"[{"Unknown":1}]"#, "v"), Err(ParseError::UnknownColumns(1))));
+        assert!(parse_services("Volatility 3 Framework 2.28.0\n[]", "v").unwrap().is_empty());
+        assert_eq!(parse_processes("[warn] low memory\n[{\"PID\": 4}]\ndone", "v").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn volatility_2_text_and_timeline_rows() {
+        let files = "0x000000001 16 0 RW---- \\Device\\HarddiskVolume1\\Program Files\\a b.exe\n";
+        assert_eq!(
+            parse_files(files, "volatility2").unwrap()[0].name.as_deref(),
+            Some("\\Device\\HarddiskVolume1\\Program Files\\a b.exe")
+        );
+        let raw = r#"{"columns":["Start","Header","Item","Details"],"rows":[["2012-07-22 02:42:32 UTC+0000","[PROCESS]","smss.exe","PID: 368/PPID: 4"]]}"#;
+        let row = &parse_timeliner(raw, "volatility2").unwrap()[0];
+        assert_eq!(row.summary, "[PROCESS] smss.exe PID: 368/PPID: 4");
+        assert_eq!(row.pid, Some(368));
+    }
+
+    #[test]
+    fn versions_and_missing_plugins_are_recognised() {
+        assert_eq!(tool_version("Volatility 3 Framework 2.28.0\n").as_deref(), Some("Volatility 3 2.28.0"));
+        assert_eq!(tool_version("Volatility Foundation Volatility Framework 2.6\n").as_deref(), Some("Volatility 2.6"));
+        let stderr = "volatility: error: argument PLUGIN: invalid choice windows.malware.malfind (choose from a, b)";
+        assert!(plugin_missing(stderr, 2));
+        assert!(!plugin_missing("Unsatisfied requirement", 1));
     }
 }

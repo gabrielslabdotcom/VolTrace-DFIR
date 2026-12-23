@@ -69,7 +69,11 @@ impl Case {
         outcome: &str,
         detail: Option<&serde_json::Value>,
     ) -> Result<AuditEvent, CaseError> {
-        let conn = self.conn()?;
+        let actor = self.analyst_label().ok().flatten();
+        let mut conn = self.conn()?;
+        // Read the previous hash and insert under one write lock, so two
+        // writers cannot chain to the same event.
+        let conn = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let prev: String = conn
             .query_row(
                 "SELECT event_hash FROM audit_events ORDER BY seq DESC LIMIT 1",
@@ -78,7 +82,6 @@ impl Case {
             )
             .unwrap_or_else(|_| "genesis".into());
         let created = Utc::now().to_rfc3339();
-        let actor = self.analyst_label().ok().flatten();
         let detail_json = detail.map(|v| v.to_string());
         let event_hash = hash_hex(&[
             &prev,
@@ -109,6 +112,7 @@ impl Case {
             ],
         )?;
         let seq = conn.last_insert_rowid();
+        conn.commit()?;
         Ok(AuditEvent {
             seq,
             prev_hash: prev,
@@ -267,7 +271,7 @@ impl Case {
     pub fn get_evidence_thread(&self, id: i64) -> Result<Option<EvidenceThread>, CaseError> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
-            "SELECT id, title, seed_id, steps_json, notes, created_at, updated_at
+            "SELECT id, title, seed_id, steps_json, notes, created_at, updated_at, disposition
              FROM evidence_threads WHERE id = ?1 AND COALESCE(tombstoned, 0) = 0",
         )?;
         let mut rows = stmt.query(params![id])?;
@@ -280,6 +284,7 @@ impl Case {
                 notes: row.get(4)?,
                 created_at: row.get(5)?,
                 updated_at: row.get(6)?,
+                disposition: row.get(7)?,
             }))
         } else {
             Ok(None)
@@ -353,7 +358,7 @@ impl Case {
     pub fn list_active_evidence_threads(&self) -> Result<Vec<EvidenceThread>, CaseError> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
-            "SELECT id, title, seed_id, steps_json, notes, created_at, updated_at
+            "SELECT id, title, seed_id, steps_json, notes, created_at, updated_at, disposition
              FROM evidence_threads WHERE COALESCE(tombstoned, 0) = 0 ORDER BY id",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -365,6 +370,7 @@ impl Case {
                 notes: row.get(4)?,
                 created_at: row.get(5)?,
                 updated_at: row.get(6)?,
+                disposition: row.get(7)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(CaseError::from)
