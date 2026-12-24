@@ -20,7 +20,9 @@ jobs:
       matrix:
         include:
           - { name: windows-x64-setup, os: windows-latest, target: x86_64-pc-windows-msvc, bundle: nsis, file: exe }
-          - { name: macos-apple-silicon, os: macos-26, target: aarch64-apple-darwin, bundle: "app,dmg", file: dmg }
+          # Built on an Intel Mac, because GitHub often has no Apple silicon Mac
+          # free. The tests of this job therefore run on Intel.
+          - { name: macos-apple-silicon, os: macos-15-intel, target: aarch64-apple-darwin, bundle: "app,dmg", file: dmg }
           - { name: macos-intel, os: macos-15-intel, target: x86_64-apple-darwin, bundle: "app,dmg", file: dmg }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
@@ -49,13 +51,28 @@ jobs:
       - name: Collect the licenses
         run: node scripts/licenses.mjs ${{ matrix.target }}
       - name: Build the installer
-        run: npx tauri build --ci --bundles ${{ matrix.bundle }} --config src-tauri/release.conf.json -- --locked
+        run: |
+          rustup target add ${{ matrix.target }}
+          npx tauri build --ci --target ${{ matrix.target }} --bundles ${{ matrix.bundle }} --config src-tauri/release.conf.json -- --locked
       - name: Name the installer
         run: |
           mkdir installer
-          files=(target/release/bundle/*/*.${{ matrix.file }})
+          files=(target/${{ matrix.target }}/release/bundle/*/*.${{ matrix.file }})
           test "${#files[@]}" = 1
           mv "${files[0]}" "installer/VolTrace-DFIR_${VERSION}_${{ matrix.name }}.${{ matrix.file }}"
+      - name: Check the app in the DMG
+        if: runner.os == 'macOS'
+        env:
+          ARCH: ${{ startsWith(matrix.target, 'aarch64') && 'arm64' || 'x86_64' }}
+        run: |
+          hdiutil attach installer/*.dmg -nobrowse -readonly -mountpoint "$RUNNER_TEMP/dmg"
+          app="$RUNNER_TEMP/dmg/VolTrace DFIR.app"
+          found="$(lipo -archs "$app/Contents/MacOS/VolTrace DFIR")"
+          echo "Built for $found"
+          test "$found" = "$ARCH"
+          # Apple silicon does not run an app without a valid signature, even an ad-hoc one.
+          codesign --verify --deep --strict --verbose=2 "$app"
+          hdiutil detach "$RUNNER_TEMP/dmg"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.name }}
