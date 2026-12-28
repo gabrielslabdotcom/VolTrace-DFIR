@@ -1,0 +1,98 @@
+# User guide. Preview: pip install -r docs/requirements.txt && zensical serve
+site_name: VolTrace DFIR Docs
+site_description: Install and use VolTrace DFIR, a desktop app for examining the memory of a Windows computer.
+docs_dir: docs/guide
+site_dir: site
+use_directory_urls: true
+
+theme:
+  name: material
+  # No fonts from outside services.
+  font: false
+  logo: images/logo.png
+  favicon: images/logo.png
+  features:
+    - navigation.sections
+    - navigation.top
+    - navigation.footer
+    - navigation.indexes
+    - content.code.copy
+    - content.tabs.link
+    - search.highlight
+    - search.suggest
+    - toc.follow
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-night
+        name: Use dark theme
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-sunny
+        name: Use light theme
+
+extra:
+  generator: false
+extra_css:
+  - stylesheets/extra.css
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.superfences
+  - pymdownx.tasklist:
+      custom_checkbox: true
+  - pymdownx.highlight
+  - pymdownx.keys
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.emoji:
+      emoji_index: !!python/name:material.extensions.emoji.twemoji
+      emoji_generator: !!python/name:material.extensions.emoji.to_svg
+
+validation:
+  omitted_files: warn
+  absolute_links: warn
+  unrecognized_links: warn
+  anchors: warn
+
+nav:
+  - Home: index.md
+  - Overview:
+      - What it does and does not do: overview/what-it-does.md
+      - How it works: overview/how-it-works.md
+  - Get started:
+      - Requirements and checklist: start/requirements.md
+      - Install on Windows: start/install-windows.md
+      - Install on a Mac: start/install-mac.md
+      - Set up Volatility 3: start/volatility.md
+  - Investigate:
+      - Tour of the app: use/tour.md
+      - Work your first case: use/first-case.md
+      - Understand flags: use/flags.md
+      - Search and save tables: use/search.md
+      - Trace and threads: use/trace.md
+      - Export and verify: use/export.md
+  - Optional features:
+      - AI reports: optional/ai-reports.md
+      - Volatility 2: optional/volatility-2.md
+      - Work offline: optional/offline.md
+  - Reference:
+      - Plugins: reference/plugins.md
+      - Command line: reference/command-line.md
+      - Settings, files and privacy: reference/files-privacy.md
+  - Help:
+      - Update or remove: help/update.md
+      - Troubleshooting: help/troubleshooting.md
+      - Questions and support: help/faq.md

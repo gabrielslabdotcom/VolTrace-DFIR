@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 310" width="820" height="310" role="img"><title>Six steps from a memory image to a verified export</title><style>text{font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;fill:#1b2129;text-anchor:middle}.h{font-size:19px;font-weight:600}.b{font-size:15px;fill:#515c6a}.s{text-anchor:start}.box{fill:#fff;stroke:#c3cbd7;stroke-width:1.5}.main{fill:#e4eefb;stroke:#1f5fae;stroke-width:2}.opt{fill:#fff;stroke:#8a96a8;stroke-width:1.5;stroke-dasharray:5 4}.a{stroke:#556274;stroke-width:2;fill:none;marker-end:url(#m)}.d{stroke:#8a96a8;stroke-width:1.75;stroke-dasharray:5 4;fill:none;marker-end:url(#m)}</style><defs><marker id="m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 10 5 0 10z" fill="#556274"/></marker></defs>
+<rect width="820" height="310" fill="#f5f6f8"/>
+<rect class="box" x="20" y="30" width="240" height="100" rx="10"/><text class="h" x="140.0" y="64.0">1. Choose</text><text class="b" x="140.0" y="89.0">Pick an image.</text><text class="b" x="140.0" y="111.0">Its hash is stored</text>
+<path class="a" d="M260 80H286"/>
+<rect class="box" x="290" y="30" width="240" height="100" rx="10"/><text class="h" x="410.0" y="64.0">2. Run</text><text class="b" x="410.0" y="89.0">Volatility plugins</text><text class="b" x="410.0" y="111.0">read the image</text>
+<path class="a" d="M530 80H556"/>
+<rect class="main" x="560" y="30" width="240" height="100" rx="10"/><text class="h" x="680.0" y="64.0">3. Review</text><text class="b" x="680.0" y="89.0">Check flags and</text><text class="b" x="680.0" y="111.0">their reasons</text>
+<rect class="box" x="20" y="180" width="240" height="100" rx="10"/><text class="h" x="140.0" y="214.0">4. Connect</text><text class="b" x="140.0" y="239.0">Build Trace and</text><text class="b" x="140.0" y="261.0">start threads</text>
+<path class="a" d="M260 230H286"/>
+<rect class="main" x="290" y="180" width="240" height="100" rx="10"/><text class="h" x="410.0" y="214.0">5. Decide</text><text class="b" x="410.0" y="239.0">Mark threads as</text><text class="b" x="410.0" y="261.0">verified or rejected</text>
+<path class="a" d="M530 230H556"/>
+<rect class="box" x="560" y="180" width="240" height="100" rx="10"/><text class="h" x="680.0" y="214.0">6. Export</text><text class="b" x="680.0" y="239.0">Save files and</text><text class="b" x="680.0" y="261.0">verify hashes</text>
+<path class="a" d="M680 130V155H140V176"/>
+</svg>

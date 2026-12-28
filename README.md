@@ -12,7 +12,7 @@ VolTrace DFIR is a desktop app for examining the memory of a Windows computer. I
 
 It runs on Windows and Mac, and your evidence stays on your computer. The optional AI report uses a model on your computer by default.
 
-[Install](#install) · [First case](#triage-workflow) · [Flags](#flags) · [Plugins](#plugins) · [Export](#export-and-verification) · [Build from source](#building-from-source) · [Changelog](CHANGELOG.md) · [License](#license)
+**[User guide](docs/guide/index.md)** · [Install](#install) · [First case](#triage-workflow) · [Flags](#flags) · [Plugins](#plugins) · [Export](#export-and-verification) · [Build from source](#building-from-source) · [Changelog](CHANGELOG.md) · [License](#license)
 
 The screenshots show a made-up case.
 
@@ -38,7 +38,7 @@ See the [changelog](CHANGELOG.md) for earlier versions and what they got wrong.
 
 ### 1. Download
 
-Get the file for your computer, and `SHA256SUMS.txt`, from [Releases](https://github.com/gabrielslabdotcom/VolTrace-DFIR/releases). If 0.7.0 is not listed there yet, you can [build it from source](#building-from-source).
+Get the file for your computer, and `SHA256SUMS.txt`, from [Releases](https://github.com/gabrielslabdotcom/VolTrace-DFIR/releases).
 
 | Computer | File |
 |----------|------|
@@ -271,7 +271,7 @@ Open **Trace** and press **Build Trace** once processes exist. Uncertain links a
 
 ## AI reports
 
-Configure the report writer in **Settings**: endpoint (default `http://127.0.0.1:11434/v1`), model (default `llama3.2`), and optional API key. The key is stored as `ai.key` with restrictive permissions, never in plaintext `ai.json`.
+Configure the report writer in **Settings**: endpoint (default `http://127.0.0.1:11434/v1`), model (default `llama3.2`), and optional API key. The key is stored in its own file, `ai.key`, which is not encrypted. On a Mac, only your account can read it.
 
 - **Report** produces model-generated synthesis with an explicit outcome (`provider_success`, `validation_failed`, `provider_unavailable`, or `deterministic_only`).
 - Local is the default. Any endpoint on another computer needs a redaction preview and confirmation, even in local mode. User names, profile paths, and IP addresses are masked. Read the preview: masking cannot recognise every identifying detail.
@@ -362,6 +362,18 @@ cargo test --workspace
 
 The tests use a small stand-in for Volatility, so they need no memory image. They also run on macOS and Windows for each pull request.
 
+### User guide
+
+The guide in `docs/guide` is a website. To preview it at `http://localhost:8000`:
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r docs/requirements.txt
+.venv/bin/zensical serve
+```
+
+`.venv/bin/zensical build --strict` checks the links and writes the finished site to `site/`, which any web server can host. The screenshots come from the made-up case above.
+
 ### Layout
 
 | Path | Role |
@@ -372,7 +384,7 @@ The tests use a small stand-in for Volatility, so they need no memory image. The
 | `src-tauri` | Tauri desktop shell and IPC commands |
 | `ui` | React frontend |
 | `scripts` | Version check and license list for the installers, and the app icons |
-| `docs` | Case schema notes, plugin evaluation notes, and screenshots |
+| `docs` | The user guide (`docs/guide`), case schema notes, plugin evaluation notes, and screenshots |
 
 ## CLI reference
 

@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 420" width="820" height="420" role="img"><title>How VolTrace DFIR, Volatility and the case folder fit together</title><style>text{font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;fill:#1b2129;text-anchor:middle}.h{font-size:19px;font-weight:600}.b{font-size:15px;fill:#515c6a}.s{text-anchor:start}.box{fill:#fff;stroke:#c3cbd7;stroke-width:1.5}.main{fill:#e4eefb;stroke:#1f5fae;stroke-width:2}.opt{fill:#fff;stroke:#8a96a8;stroke-width:1.5;stroke-dasharray:5 4}.a{stroke:#556274;stroke-width:2;fill:none;marker-end:url(#m)}.d{stroke:#8a96a8;stroke-width:1.75;stroke-dasharray:5 4;fill:none;marker-end:url(#m)}</style><defs><marker id="m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 10 5 0 10z" fill="#556274"/></marker></defs>
+<rect width="820" height="420" fill="#f5f6f8"/>
+<text class="h s" x="20" y="34">On your computer</text>
+<rect class="box" x="20" y="70" width="170" height="120" rx="10"/><text class="h" x="105.0" y="114.0">Memory image</text><text class="b" x="105.0" y="139.0">A raw dump.</text><text class="b" x="105.0" y="161.0">Never changed</text>
+<path class="a" d="M190 130H246"/>
+<text class="b" x="218" y="119">read</text>
+<rect class="box" x="250" y="70" width="170" height="120" rx="10"/><text class="h" x="335.0" y="114.0">Volatility 3</text><text class="b" x="335.0" y="139.0">A separate program.</text><text class="b" x="335.0" y="161.0">Reads the image</text>
+<path class="a" d="M480 112H424"/>
+<text class="b" x="452" y="101">runs</text>
+<path class="a" d="M420 150H476"/>
+<text class="b" x="450" y="172">output</text>
+<rect class="main" x="480" y="55" width="170" height="150" rx="10"/><text class="h" x="565.0" y="103.0">VolTrace DFIR</text><text class="b" x="565.0" y="128.0">Runs plugins</text><text class="b" x="565.0" y="150.0">Explains flags</text><text class="b" x="565.0" y="172.0">Links evidence</text>
+<path class="a" d="M650 130H696"/>
+<rect class="box" x="700" y="70" width="100" height="120" rx="10"/><text class="h" x="750.0" y="114.0">You</text><text class="b" x="750.0" y="139.0">Check</text><text class="b" x="750.0" y="161.0">and decide</text>
+<path class="a" d="M565 205V256"/>
+<text class="b" x="615" y="236">saves</text>
+<rect class="box" x="480" y="260" width="170" height="130" rx="10"/><text class="h" x="565.0" y="298.0">Case folder</text><text class="b" x="565.0" y="323.0">Results, raw output,</text><text class="b" x="565.0" y="345.0">hashes, audit log</text><text class="b" x="565.0" y="367.0">and export</text>
+<rect class="opt" x="20" y="260" width="170" height="130" rx="10"/><text class="h" x="105.0" y="309.0">Volatility 2.6</text><text class="b" x="105.0" y="334.0">Optional, for old</text><text class="b" x="105.0" y="356.0">Windows versions</text>
+<rect class="opt" x="250" y="260" width="170" height="130" rx="10"/><text class="h" x="335.0" y="309.0">AI model</text><text class="b" x="335.0" y="334.0">Optional, writes</text><text class="b" x="335.0" y="356.0">a draft report</text>
+<path class="d" d="M480 190H455V228H105V256"/>
+<path class="d" d="M335 228V256"/>
+</svg>
