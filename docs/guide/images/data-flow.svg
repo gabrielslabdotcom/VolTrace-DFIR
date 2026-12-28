@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 400" width="820" height="400" role="img"><title>What can leave your computer</title><style>text{font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;fill:#1b2129;text-anchor:middle}.h{font-size:19px;font-weight:600}.b{font-size:15px;fill:#515c6a}.s{text-anchor:start}.box{fill:#fff;stroke:#c3cbd7;stroke-width:1.5}.main{fill:#e4eefb;stroke:#1f5fae;stroke-width:2}.opt{fill:#fff;stroke:#8a96a8;stroke-width:1.5;stroke-dasharray:5 4}.a{stroke:#556274;stroke-width:2;fill:none;marker-end:url(#m)}.d{stroke:#8a96a8;stroke-width:1.75;stroke-dasharray:5 4;fill:none;marker-end:url(#m)}</style><defs><marker id="m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 10 5 0 10z" fill="#556274"/></marker></defs>
+<rect width="820" height="400" fill="#f5f6f8"/>
+<rect x="20" y="50" width="380" height="330" rx="12" fill="#e4eefb" stroke="#1f5fae" stroke-width="2"/>
+<text class="h s" x="40" y="84">Your computer</text>
+<rect class="box" x="45" y="105" width="330" height="72" rx="10"/><text class="h" x="210.0" y="136.0">Memory image</text><text class="b" x="210.0" y="161.0">Never uploaded</text>
+<rect class="box" x="45" y="190" width="330" height="80" rx="10"/><text class="h" x="210.0" y="225.0">Volatility 3</text><text class="b" x="210.0" y="250.0">Needs symbols for this Windows version</text>
+<rect class="box" x="45" y="283" width="330" height="80" rx="10"/><text class="h" x="210.0" y="318.0">Case folder</text><text class="b" x="210.0" y="343.0">Evidence, results and export</text>
+<text class="h" x="560" y="34">Internet or another computer</text>
+<path class="d" d="M375 230H576"/>
+<text class="b" x="485" y="196">symbol request</text>
+<rect class="opt" x="580" y="185" width="220" height="90" rx="10"/><text class="h" x="690.0" y="214.0">Microsoft</text><text class="b" x="690.0" y="239.0">Symbol server.</text><text class="b" x="690.0" y="261.0">Not needed offline</text>
+<path class="d" d="M375 323H576"/>
+<text class="b" x="487" y="309">masked summary</text>
+<text class="b" x="487" y="346">after you agree</text>
+<rect class="opt" x="580" y="290" width="220" height="80" rx="10"/><text class="h" x="690.0" y="325.0">Remote AI service</text><text class="b" x="690.0" y="350.0">Only if you set one up</text>
+<text class="b" x="600" y="120">VolTrace has no account,</text>
+<text class="b" x="600" y="142">telemetry or cloud storage</text>
+</svg>

@@ -13,3 +13,8 @@ lumen-cases/
 *.log
 Module_05/
 Admin_ProcessingCrime.pdf
+
+# User guide
+/site/
+/.cache/
+/.venv/

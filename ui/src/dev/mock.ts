@@ -1,11 +1,11 @@
 import { mockIPC } from "@tauri-apps/api/mocks";
-import type { CaseStatus, Coverage, Flag, ProcessLink, ProcessRow, Snapshot, TraceGraph } from "../api";
+import type { AiNarrative, CaseStatus, Coverage, Flag, ProcessLink, ProcessRow, Snapshot, TraceGraph } from "../api";
 import { DATASETS } from "../lib/catalog";
 
 /**
  * A made-up case for working on the UI in a browser: `npm run dev`, then
  * open `/?mock`. Add `&empty` for a new case, `&files=50000` for a large one, or
- * `&demo` for a finished case, as in the README screenshots.
+ * `&demo` for a finished case, as in the README and guide screenshots.
  */
 export function install() {
   const params = new URLSearchParams(location.search);
@@ -21,6 +21,7 @@ export function install() {
   let volatility = params.has("empty") || params.has("welcome") ? null : "/tools/volatility3/vol";
   let lastError: string | null = null;
   let threads: Record<string, unknown>[] = [];
+  let narrative: AiNarrative | null = null;
   const job = (kind: string) => {
     busyUntil = Date.now() + 2500;
     snap = { ...snap, jobs: [...snap.jobs, { id: snap.jobs.length + 1, kind, status: "succeeded", command: `vol windows.${kind}`, log: "Finished", startedAt: new Date().toISOString(), finishedAt: null, elapsedMs: 2500 }] };
@@ -40,7 +41,11 @@ export function install() {
       case "volatility_path": return volatility;
       case "set_volatility_path": volatility = args.executable; return null;
       case "find_volatility": return params.has("found") ? ["/usr/local/bin/vol", "/Users/analyst/.local/bin/vol"] : [];
-      case "volatility2_path": case "get_latest_narrative": return null;
+      case "volatility2_path": return null;
+      case "get_latest_narrative": return narrative;
+      case "generate_ai_narrative":
+        narrative = report(graph?.graphHash ?? "");
+        return { narrative, reportMarkdown: "", manifest: null, runId: 1, reportPath: `${snap.dir}/ai/report_20240301T100000Z.md` };
       case "check_volatility": return { version: "Volatility 3 2.28.2", tested: params.has("other") ? "Volatility 3 2.28.2" : null, features: [
         { label: "Processes", available: true, note: null },
         { label: "Account hashes and secrets", available: false, note: "Needs pycryptodome" },
@@ -61,7 +66,7 @@ export function install() {
       case "get_case_brief": return graph && { gaps: [{ id: "g", message: "The latest Scheduled tasks run did not finish.", suggestPlugin: "persistence" }] };
       case "list_evidence_threads": return threads;
       case "start_evidence_thread": {
-        const made = { id: threads.length + 1, title: args.title, seedId: args.seedId, stepsJson: JSON.stringify([{ evidenceId: args.seedId, note: null, status: "active" }]), notes: null, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), disposition: null };
+        const made = { id: threads.length + 1, title: args.title, seedId: args.seedId, stepsJson: JSON.stringify(linked(graph, args.seedId)), notes: null, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), disposition: null };
         threads = [...threads, made];
         return made;
       }
@@ -93,6 +98,37 @@ export function install() {
       default: return null;
     }
   });
+}
+
+/** The seed, what is linked to it, and its parents, as the app collects them. */
+function linked(graph: TraceGraph | null, seed: string) {
+  const edges = graph?.edges ?? [];
+  const near = edges.filter((edge) => edge.from === seed || edge.to === seed);
+  const ids = [seed, ...near.map((edge) => (edge.from === seed ? edge.to : edge.from))];
+  const parentOf = (id: string) => edges.find((edge) => edge.kind === "spawned" && edge.to === id)?.from;
+  for (let at = parentOf(seed); at; at = parentOf(at)) ids.push(at);
+  const uncertain = (id: string) => near.some((edge) => edge.confidenceClass === "candidate" && (edge.from === id || edge.to === id));
+  return [...new Set(ids)].map((id) => ({ evidenceId: id, status: "active", note: id !== seed && uncertain(id) ? "Uncertain link" : null }));
+}
+
+/** A made-up report, written by hand. */
+function report(graphHash: string): AiNarrative {
+  return {
+    aiRunFormatVersion: 1, generatedBy: "mock", model: "llama3.2", providerMode: "local", createdAt: new Date().toISOString(), graphHash, outcome: "provider_success",
+    summary: [
+      { text: "A program named svchost.exe ran from C:\\Users\\Public, which is not where Windows keeps it.", citations: ["obs:p4120"] },
+      { text: "It was started by PowerShell and had an open connection to a public address.", citations: ["obs:p3988", "obs:c1"] },
+    ],
+    theories: [{
+      title: "A program disguised as a Windows service host", confidence: "medium", mitre: "T1036.005", citations: ["obs:p4120"], unverified: true,
+      observedActivity: "The program uses the name of a Windows component, runs from a shared folder and starts again through a Run key.",
+      supportingEvidence: [
+        { id: "obs:p4120", reason: "Runs from an unexpected folder" }, { id: "obs:r1", reason: "Starts the same file at sign-in" },
+      ],
+      nextSteps: ["Get the file from disk and compare its SHA-1 with the Amcache entry", "Look for the remote address in firewall and proxy logs"],
+    }],
+    limitations: ["Only the highest-scoring evidence was given to the model."],
+  };
 }
 
 const flag = (label: string, severity: Flag["severity"], weight: number, reason: string): Flag => ({ label, severity, weight, reason });

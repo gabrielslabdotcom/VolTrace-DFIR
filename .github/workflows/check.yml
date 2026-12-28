@@ -39,3 +39,15 @@ jobs:
         run: npm --prefix ui run build
       - name: Run the Rust tests
         run: cargo test --workspace --locked --no-fail-fast
+
+  docs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r docs/requirements.txt
+      - name: Build the user guide (fails on broken links)
+        run: zensical build --strict
